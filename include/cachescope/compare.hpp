@@ -34,6 +34,11 @@ struct ComparisonRun {
     std::string compiler;
     std::string preset;
     std::string source_file;
+    std::string version;
+    std::string timestamp_utc;
+    std::string pinned_cpu;
+    std::string target_sample_ms;
+    bool cancelled = false;
     std::uint64_t l1d_bytes = 0;
     std::uint64_t l2_bytes = 0;
     std::uint64_t l3_bytes = 0;

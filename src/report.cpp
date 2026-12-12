@@ -9,6 +9,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
 
@@ -122,8 +123,8 @@ std::string y_axis_title(const SweepSeries& series) {
     return "ns / access";
 }
 
-double point_y(const SweepSeries& series, const SweepPoint& p) {
-    return series.y == YAxis::gib_per_second ? p.gib_per_second.median : p.ns_per_access.median;
+const Statistics& chart_stats(const SweepSeries& series, const SweepPoint& p) {
+    return series.y == YAxis::gib_per_second ? p.gib_per_second : p.ns_per_access;
 }
 
 void write_stats_json(std::ostream& out, const Statistics& s) {
@@ -163,7 +164,7 @@ struct Marker {
 };
 
 std::string svg_chart(const SweepSeries& series, const std::vector<Marker>& markers) {
-    if (series.points.size() < 2) return {};
+    if (series.points.empty()) return {};
     constexpr double width = 880.0;
     constexpr double height = 320.0;
     constexpr double left = 76.0;
@@ -180,22 +181,25 @@ std::string svg_chart(const SweepSeries& series, const std::vector<Marker>& mark
         const auto raw_x = series.x_value(p);
         if (raw_x == 0) continue;
         xs.push_back(std::log2(static_cast<double>(raw_x)));
-        ys.push_back(point_y(series, p));
+        ys.push_back(chart_stats(series, p).median);
         kept.push_back(&p);
     }
-    if (xs.size() < 2) return {};
+    if (xs.empty()) return {};
 
     const auto [xmin_it, xmax_it] = std::minmax_element(xs.begin(), xs.end());
     const auto [ymin_it, ymax_it] = std::minmax_element(ys.begin(), ys.end());
-    const double xmin = *xmin_it;
-    const double xmax = *xmax_it;
+    const double xmin = *xmin_it - (xs.size() == 1 ? 0.5 : 0.0);
+    const double xmax = *xmax_it + (xs.size() == 1 ? 0.5 : 0.0);
     const double ymin = std::min(0.0, *ymin_it);
-    const double ymax = *ymax_it > ymin ? *ymax_it * 1.05 : ymin + 1.0;
+    double high = *ymax_it;
+    for (const auto* p : kept) high = std::max(high, chart_stats(series, *p).p95);
+    const double ymax = high > ymin ? high * 1.05 : ymin + 1.0;
 
     auto sx = [&](double x) { return left + (x - xmin) / std::max(1e-12, xmax - xmin) * plot_w; };
     auto sy = [&](double y) { return top + plot_h - (y - ymin) / std::max(1e-12, ymax - ymin) * plot_h; };
 
     std::ostringstream svg;
+    svg.imbue(std::locale::classic());
     svg << std::fixed << std::setprecision(2);
     svg << "<div class='chart'><h3>" << html_escape(series.title) << "</h3>"
         << "<svg viewBox='0 0 " << width << ' ' << height << "' role='img' aria-label='"
@@ -225,13 +229,26 @@ std::string svg_chart(const SweepSeries& series, const std::vector<Marker>& mark
         << "' y2='" << (top + plot_h) << "'/><line class='axis' x1='" << left << "' y1='" << top
         << "' x2='" << left << "' y2='" << (top + plot_h) << "'/>";
 
+    if (xs.size() > 1) {
+        svg << "<polygon class='spread' points='";
+        for (std::size_t i = 0; i < xs.size(); ++i) {
+            svg << sx(xs[i]) << ',' << sy(chart_stats(series, *kept[i]).p95) << ' ';
+        }
+        for (std::size_t i = xs.size(); i-- > 0;) {
+            svg << sx(xs[i]) << ',' << sy(chart_stats(series, *kept[i]).p05) << ' ';
+        }
+        svg << "'/>";
+    }
     svg << "<polyline class='series' fill='none' points='";
     for (std::size_t i = 0; i < xs.size(); ++i) svg << sx(xs[i]) << ',' << sy(ys[i]) << ' ';
     svg << "'/>";
     for (std::size_t i = 0; i < xs.size(); ++i) {
         svg << "<circle class='point' cx='" << sx(xs[i]) << "' cy='" << sy(ys[i]) << "' r='3'><title>"
             << html_escape(x_label(series, *kept[i])) << ": " << fixed(ys[i], 2) << ' '
-            << html_escape(y_axis_title(series)) << "</title></circle>";
+            << html_escape(y_axis_title(series)) << " · p05–p95 "
+            << fixed(chart_stats(series, *kept[i]).p05, 2) << "–"
+            << fixed(chart_stats(series, *kept[i]).p95, 2) << " · "
+            << chart_stats(series, *kept[i]).sample_count << " samples</title></circle>";
     }
 
     const std::size_t tick_count = std::min<std::size_t>(7, kept.size());
@@ -273,11 +290,11 @@ body{margin:0;font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI"
 .wrap{max-width:1120px;margin:auto;padding:28px}
 .hero{background:var(--head);color:var(--headfg);border-radius:18px;padding:26px 28px}
 .hero h1{margin:0 0 8px;font-size:30px}.hero p{margin:6px 0;opacity:.82}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
-.card,.chart{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-top:16px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:16px}
+.card,.chart{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-top:16px;min-width:0;overflow-x:auto}
 .chart svg{width:100%;height:auto}
 .axis{stroke:var(--muted);stroke-width:1}.grid{stroke:var(--line);stroke-width:1}
-.series{stroke:var(--accent);stroke-width:2.5}.point{fill:var(--accent)}
+.series{stroke:var(--accent);stroke-width:2.5}.point{fill:var(--accent)}.spread{fill:var(--accent);opacity:.16}
 .marker{stroke:var(--muted);stroke-width:1;stroke-dasharray:4 4}
 .markerlabel{font-size:10px;fill:var(--muted)}
 .tick{font-size:10px;fill:var(--muted)}.axislabel{font-size:11px;fill:var(--muted)}
@@ -300,6 +317,7 @@ void write_json(std::ostream& out, const BenchmarkResult& result) {
         << "  \"timestamp_utc\":\"" << json_escape(result.timestamp_utc) << "\",\n"
         << "  \"label\":\"" << json_escape(result.label) << "\",\n"
         << "  \"duration_seconds\":" << result.duration_seconds << ",\n"
+        << "  \"cancelled\":" << (result.cancelled ? "true" : "false") << ",\n"
         << "  \"system\":{"
         << "\"cpu_name\":\"" << json_escape(result.system.cpu_name) << "\","
         << "\"architecture\":\"" << json_escape(result.system.architecture) << "\","
@@ -314,6 +332,7 @@ void write_json(std::ostream& out, const BenchmarkResult& result) {
         << "\"affinity_supported\":" << (result.system.affinity_supported ? "true" : "false") << ','
         << "\"affinity_applied\":" << (result.system.affinity_applied ? "true" : "false") << ','
         << "\"pinned_cpu\":" << result.system.pinned_cpu << ','
+        << "\"cache_geometry_cpu\":" << result.system.cache_geometry_cpu << ','
         << "\"cpu_mhz_start\":" << result.system.cpu_mhz_start << ','
         << "\"cpu_mhz_peak\":" << result.system.cpu_mhz_peak << ','
         << "\"cpu_mhz_end\":" << result.system.cpu_mhz_end << ','
@@ -326,6 +345,11 @@ void write_json(std::ostream& out, const BenchmarkResult& result) {
             << ",\"sharing_threads\":" << c.sharing_threads << ",\"instances\":" << c.instances
             << ",\"associativity_ways\":" << c.associativity_ways << ",\"source\":\""
             << geometry_source_name(c.source) << "\"}";
+    }
+    out << "],\"eligible_cpus\":[";
+    for (std::size_t i = 0; i < result.system.eligible_cpus.size(); ++i) {
+        if (i) out << ',';
+        out << result.system.eligible_cpus[i];
     }
     out << "],\"notes\":[";
     for (std::size_t i = 0; i < result.system.notes.size(); ++i) {
@@ -341,7 +365,13 @@ void write_json(std::ostream& out, const BenchmarkResult& result) {
         << "\"warmup_samples\":" << result.config.warmup_samples << ','
         << "\"target_sample_ms\":" << result.config.target_sample_ms << ','
         << "\"pin_thread\":" << (result.config.pin_thread ? "true" : "false") << ','
-        << "\"preferred_cpu\":" << result.config.preferred_cpu << "},\n";
+        << "\"preferred_cpu\":" << result.config.preferred_cpu << ','
+        << "\"include_copy\":" << (result.config.include_copy ? "true" : "false") << ','
+        << "\"include_line_probe\":" << (result.config.include_line_probe ? "true" : "false") << ','
+        << "\"include_stride_probe\":" << (result.config.include_stride_probe ? "true" : "false") << ','
+        << "\"include_associativity_probe\":" << (result.config.include_associativity_probe ? "true" : "false") << ','
+        << "\"include_tlb_probe\":" << (result.config.include_tlb_probe ? "true" : "false") << ','
+        << "\"include_coherency_probe\":" << (result.config.include_coherency_probe ? "true" : "false") << "},\n";
 
     out << "  \"series\":[";
     for (std::size_t s = 0; s < result.series.size(); ++s) {
@@ -432,19 +462,13 @@ std::string associativity_context(const BenchmarkResult& result, std::uint64_t s
         if (c.type != CacheType::data && c.type != CacheType::unified) continue;
         if (c.associativity_ways == 0 || c.associativity_ways == 0xFFFFFFFFu) continue;
         if (c.size_bytes / c.associativity_ways != stride) continue;
-        // The probe steps one block at a time, so an off-by-one against the
-        // reported way count is measurement granularity, not a disagreement.
-        const auto difference = observed_ways > c.associativity_ways
-                                    ? observed_ways - c.associativity_ways
-                                    : c.associativity_ways - observed_ways;
         std::ostringstream out;
-        out << "- this stride maps onto one set of the reported L" << c.level << " ("
-            << format_bytes(c.size_bytes) << ", " << c.associativity_ways << "-way), which the observed "
-            << "knee " << (difference <= 1 ? "matches" : "does not match");
+        out << "· L" << c.level << " has the same size/ways stride under simple modulo indexing ("
+            << format_bytes(c.size_bytes) << ", " << c.associativity_ways << "-way). "
+            << (observed_ways == c.associativity_ways ? "The block count agrees." : "The block count differs.");
         return out.str();
     }
-    return "- no reported cache has size/ways equal to this stride, so the knee reflects a "
-           "combination of levels rather than one of them";
+    return "· no reported cache has this size/ways stride";
 }
 
 std::uint64_t level_size(const BenchmarkResult& result, int level) {
@@ -462,15 +486,15 @@ void write_csv(std::ostream& out, const BenchmarkResult& result) {
     out << "label,timestamp_utc,cpu,os,architecture,pointer_bits,compiler,preset,probe,probe_title,"
            "x_axis,y_axis,x_value,working_set_bytes,stride_bytes,element_count,median_ns_per_access,"
            "p05_ns_per_access,p95_ns_per_access,mad_ns,cv,median_gib_s,p05_gib_s,p95_gib_s,"
-           "operations_per_sample,l1d_bytes,l2_bytes,l3_bytes,line_bytes,cpu_mhz\n";
+           "operations_per_sample,l1d_bytes,l2_bytes,l3_bytes,line_bytes,cpu_mhz,version,pinned_cpu,"
+           "sample_count,target_sample_ms,cancelled\n";
 
     const auto l1 = level_size(result, 1);
     const auto l2 = level_size(result, 2);
     const auto l3 = level_size(result, 3);
     std::uint32_t line = 0;
     for (const auto& c : result.system.caches) line = std::max(line, c.line_size_bytes);
-    // Peak-under-load is the clock the measured code actually ran at, so it is
-    // the right basis for the cycle counts the comparison tool derives.
+    // Clock snapshots supply a conversion factor for an approximate cycle estimate.
     const double mhz = result.system.cpu_mhz_peak > 0.0 ? result.system.cpu_mhz_peak
                                                         : result.system.cpu_mhz_start;
 
@@ -487,7 +511,9 @@ void write_csv(std::ostream& out, const BenchmarkResult& result) {
                 << p.ns_per_access.mad << ',' << p.ns_per_access.coefficient_of_variation << ','
                 << p.gib_per_second.median << ',' << p.gib_per_second.p05 << ',' << p.gib_per_second.p95
                 << ',' << p.operations_per_sample << ',' << l1 << ',' << l2 << ',' << l3 << ',' << line
-                << ',' << mhz << '\n';
+                << ',' << mhz << ',' << csv_escape(result.version) << ',' << result.system.pinned_cpu << ','
+                << chart_stats(series, p).sample_count << ',' << result.config.target_sample_ms << ','
+                << (result.cancelled ? "true" : "false") << '\n';
         }
     }
 }
@@ -495,6 +521,8 @@ void write_csv(std::ostream& out, const BenchmarkResult& result) {
 void write_markdown(std::ostream& out, const BenchmarkResult& result) {
     out << "# CacheScope report - " << markdown_escape(result.label) << "\n\n";
     out << "| Field | Value |\n|---|---|\n"
+        << "| Version | " << markdown_escape(result.version) << " |\n"
+        << "| Status | " << (result.cancelled ? "Cancelled, partial data" : "Finished") << " |\n"
         << "| CPU | " << markdown_escape(result.system.cpu_name) << " |\n"
         << "| Operating system | " << markdown_escape(result.system.operating_system) << " |\n"
         << "| Architecture | " << markdown_escape(result.system.architecture) << " ("
@@ -518,6 +546,9 @@ void write_markdown(std::ostream& out, const BenchmarkResult& result) {
         << "| Timestamp (UTC) | " << markdown_escape(result.timestamp_utc) << " |\n\n";
 
     out << "## Hardware-reported cache geometry\n\n";
+    if (result.system.cache_geometry_cpu >= 0) {
+        out << "Cache records visible to logical CPU " << result.system.cache_geometry_cpu << ".\n\n";
+    }
     if (result.system.caches.empty()) {
         out << "The operating system did not report cache geometry on this machine.\n\n";
     } else {
@@ -545,16 +576,16 @@ void write_markdown(std::ostream& out, const BenchmarkResult& result) {
     out << '\n';
 
     out << "## Experimental findings\n\n";
-    out << "These come from the measurements themselves, not from the operating system.\n\n";
+    out << "Each value describes a transition in the experiment's access pattern.\n\n";
     out << "- Serialized line-pair transition: "
         << (result.experimental.line_size_bytes
                 ? std::to_string(result.experimental.line_size_bytes) + " B"
-                : "not decisive")
+                : (result.find("line_pair") ? "not decisive" : "not run"))
         << '\n';
-    out << "- Spatial-locality saturation stride (upper bound on the line size): "
+    out << "- Spatial-locality saturation stride: "
         << (result.experimental.spatial_saturation_bytes
                 ? std::to_string(result.experimental.spatial_saturation_bytes) + " B"
-                : "not decisive")
+                : (result.find("stride") ? "not decisive" : "not run"))
         << '\n';
     out << "- Fastest dependent access: " << maybe(result.experimental.fastest_latency_ns, 2, " ns") << '\n';
     out << "- Latency escalation (working set at which latency reached each multiple of that floor): ";
@@ -571,11 +602,11 @@ void write_markdown(std::ostream& out, const BenchmarkResult& result) {
     out << "- TLB reach knee: "
         << (result.experimental.tlb_reach_pages
                 ? std::to_string(result.experimental.tlb_reach_pages) + " pages"
-                : "not detected")
+                : (result.find("tlb") ? "not detected" : "not run"))
         << '\n';
     for (const auto& [stride, ways] : result.experimental.associativity_ways) {
         out << "- Conflict-miss knee at " << format_bytes(stride) << " stride: " << ways
-            << " blocks fit before thrashing " << markdown_escape(associativity_context(result, stride, ways))
+            << " blocks before the detected rise " << markdown_escape(associativity_context(result, stride, ways))
             << '\n';
     }
     out << '\n';
@@ -584,14 +615,16 @@ void write_markdown(std::ostream& out, const BenchmarkResult& result) {
         out << "## Cache coherence / false sharing\n\n";
         out << "| CPU pair | Same line | Separate lines | Single thread | Ping-pong |\n|---|---|---|---|---|\n";
         for (const auto& p : result.coherency.pairs) {
-            out << "| " << markdown_escape(p.label) << " (cpu " << p.cpu_a << " + " << p.cpu_b << ") | "
+            out << "| " << markdown_escape(p.label);
+            if (p.pinned) out << " (CPU " << p.cpu_a << " + " << p.cpu_b << ')';
+            out << " | "
                 << maybe(p.shared_line_ns.median, 2, " ns") << " | "
                 << maybe(p.padded_line_ns.median, 2, " ns") << " | "
                 << maybe(p.single_thread_ns.median, 2, " ns") << " | "
                 << maybe(p.ping_pong_ns.median, 2, " ns") << " |\n";
         }
-        out << "\nThe \"same line\" column is the false-sharing cost: identical work, "
-               "identical instruction count, only the memory layout differs.\n\n";
+        out << "\nIncrement columns are elapsed nanoseconds per operation across the participating threads. "
+               "Ping-pong measures the round-trip handoff time.\n\n";
     }
 
     if (!result.warnings.empty()) {
@@ -621,6 +654,8 @@ void write_html(std::ostream& out, const BenchmarkResult& result) {
         << "</p></section>";
 
     out << "<div class='grid2'><section class='card'><h2>Run quality</h2><table>"
+        << "<tr><th>Version</th><td>" << html_escape(result.version) << "</td></tr>"
+        << "<tr><th>Status</th><td>" << (result.cancelled ? "Cancelled, partial data" : "Finished") << "</td></tr>"
         << "<tr><th>Preset</th><td>" << html_escape(result.config.preset) << "</td></tr>"
         << "<tr><th>Samples / point</th><td>" << result.config.samples << "</td></tr>"
         << "<tr><th>Target sample time</th><td>" << result.config.target_sample_ms << " ms</td></tr>"
@@ -641,6 +676,9 @@ void write_html(std::ostream& out, const BenchmarkResult& result) {
         << "</table></section>";
 
     out << "<section class='card'><h2>Hardware-reported cache geometry</h2>";
+    if (result.system.cache_geometry_cpu >= 0) {
+        out << "<p class='small'>Cache records visible to logical CPU " << result.system.cache_geometry_cpu << ".</p>";
+    }
     if (result.system.caches.empty()) {
         out << "<p class='small'>This operating system did not report cache geometry. The experimental "
                "curves below still characterize the memory hierarchy.</p>";
@@ -660,10 +698,10 @@ void write_html(std::ostream& out, const BenchmarkResult& result) {
 
     out << "<section class='card'><h2>Comparison summary</h2>"
            "<p class='small'>Representative points sit near 50% of each reported cache size, which limits "
-           "boundary mixing. This is not a claim of perfect cache isolation. Cycle counts use the core "
-           "frequency reported by the OS during the run and are approximate.</p>"
+           "boundary mixing. Each value reflects the full access path at that footprint. Approximate cycles "
+           "use an operating-system clock snapshot.</p>"
            "<table><tr><th>Region</th><th>Reported</th><th>Ways</th><th>Measured set</th>"
-           "<th>Dependent latency</th><th>Cycles</th><th>Read</th><th>Write</th><th>Copy</th></tr>";
+           "<th>Dependent latency</th><th>Est. cycles</th><th>Read</th><th>Write</th><th>Copy</th></tr>";
     for (const auto& s : result.level_summary) {
         out << "<tr><td>" << html_escape(s.label) << "</td><td>"
             << (s.reported_size_bytes ? format_bytes(s.reported_size_bytes) : "-") << "</td><td>"
@@ -676,18 +714,17 @@ void write_html(std::ostream& out, const BenchmarkResult& result) {
     }
     out << "</table></section>";
 
-    out << "<section class='card'><h2>Experimental findings<span class='tag'>measured, not reported</span></h2><table>"
+    out << "<section class='card'><h2>Experimental findings</h2><table>"
         << "<tr><th>Serialized line-pair transition</th><td>"
         << (result.experimental.line_size_bytes
                 ? std::to_string(result.experimental.line_size_bytes) + " B"
-                : "not decisive")
+                : (result.find("line_pair") ? "not decisive" : "not run"))
         << "</td></tr><tr><th>Spatial-locality saturation stride</th><td>"
         << (result.experimental.spatial_saturation_bytes
                 ? std::to_string(result.experimental.spatial_saturation_bytes) +
-                      " B <span class='small'>stride beyond which each element costs a full transfer. "
-                      "An upper bound on the line size: hardware prefetchers keep larger strides cheap "
-                      "and push this outwards.</span>"
-                : "not decisive")
+                      " B <span class='small'>the stride where per-touch cost levels off in this run. "
+                      "Prefetch and page layout can affect it.</span>"
+                : (result.find("stride") ? "not decisive" : "not run"))
         << "</td></tr><tr><th>Fastest dependent access</th><td>"
         << maybe(result.experimental.fastest_latency_ns, 2, " ns")
         << " <span class='small'>the machine's own floor, used as the reference below</span>"
@@ -706,11 +743,11 @@ void write_html(std::ostream& out, const BenchmarkResult& result) {
                 ? std::to_string(result.experimental.tlb_reach_pages) + " pages (" +
                       format_bytes(result.experimental.tlb_reach_pages * result.system.page_size_bytes) +
                       " of address space)"
-                : "not detected")
+                : (result.find("tlb") ? "not detected" : "not run"))
         << "</td></tr>";
     for (const auto& [stride, ways] : result.experimental.associativity_ways) {
         out << "<tr><th>Conflict knee at " << format_bytes(stride) << " stride</th><td>" << ways
-            << " blocks fit before thrashing <span class='small'>"
+            << " blocks before the detected rise <span class='small'>"
             << html_escape(associativity_context(result, stride, ways)) << "</span></td></tr>";
     }
     out << "</table></section>";
@@ -718,15 +755,17 @@ void write_html(std::ostream& out, const BenchmarkResult& result) {
     if (result.coherency.measured) {
         out << "<section class='card'><h2>Cache coherence and false sharing</h2>"
                "<p class='small'>Two threads perform exactly the same number of atomic increments. The only "
-               "difference between the first two columns is whether their counters share one cache line.</p>"
+               "difference between the first two columns is whether their counters share one cache line. "
+               "Increment timings are elapsed time divided by total increments.</p>"
                "<table><tr><th>CPU pair</th><th>Same line</th><th>Separate lines</th><th>Single thread</th>"
                "<th>Ping-pong round trip</th><th>False-sharing penalty</th></tr>";
         for (const auto& p : result.coherency.pairs) {
             const double penalty = p.padded_line_ns.median > 0.0
                                        ? p.shared_line_ns.median / p.padded_line_ns.median
                                        : 0.0;
-            out << "<tr><td>" << html_escape(p.label) << " <span class='small'>(cpu " << p.cpu_a << " + "
-                << p.cpu_b << (p.pinned ? ", pinned" : ", not pinned") << ")</span></td>"
+            out << "<tr><td>" << html_escape(p.label);
+            if (p.pinned) out << " <span class='small'>(CPU " << p.cpu_a << " + " << p.cpu_b << ")</span>";
+            out << "</td>"
                 << "<td class='metric'>" << maybe(p.shared_line_ns.median, 2, " ns") << "</td>"
                 << "<td class='metric'>" << maybe(p.padded_line_ns.median, 2, " ns") << "</td>"
                 << "<td class='metric'>" << maybe(p.single_thread_ns.median, 2, " ns") << "</td>"
@@ -747,6 +786,8 @@ void write_html(std::ostream& out, const BenchmarkResult& result) {
         out << "</ul></section>";
     }
 
+    out << "<section class='card'><h2>Measurement curves</h2><p class='small'>"
+           "Lines show batch medians. Shading shows the observed 5th–95th percentile across timed batches.</p></section>";
     for (const auto& series : result.series) {
         out << svg_chart(series, cache_markers(result, series));
     }
@@ -757,35 +798,15 @@ void write_html(std::ostream& out, const BenchmarkResult& result) {
            "Streaming read/write/copy curves are the opposite: they deliberately allow vectorization, "
            "prefetching and multiple outstanding requests, so they show practical throughput rather than "
            "single-access latency.</p>"
-           "<p><strong>Conflict-miss probe.</strong> Blocks spaced by a power-of-two stride compete for the "
-           "same cache set. When the number of blocks passes the associativity of the cache whose "
-           "size/ways equals that stride, every access starts missing. The knee is the observed way count "
-           "for that level.</p>"
-           "<p><strong>TLB probe.</strong> Only one cache line is touched per page, so the resident data "
-           "stays small while the number of translations grows. Knees here are TLB effects, not cache "
-           "effects, which is why huge pages change them.</p>"
-           "<p><strong>Reported versus measured.</strong> The geometry table is what the OS or CPUID says. "
-           "Everything else is what this machine actually did. Real CPUs have sliced and non-inclusive "
-           "caches, adjacent-line and stride prefetchers, hybrid core types, NUMA effects, cache hashing, "
-           "SMT contention, frequency scaling and virtualization, so a measured knee need not land exactly "
-           "on a reported boundary. Compare machines using the same CacheScope version, the same preset, "
-           "and comparable power and thermal conditions, and prefer three runs per machine over one.</p>"
+           "<p><strong>Conflict-miss probe.</strong> A power-of-two spacing can make blocks compete for "
+           "a subset of cache sets. Indexing, replacement policy and physical page placement affect the result.</p>"
+           "<p><strong>TLB probe.</strong> One node per base-page slot grows translation pressure while limiting "
+           "the data footprint. Cache conflicts, page-walk caches and huge pages can shift a measured step.</p>"
+           "<p><strong>Comparisons.</strong> Match CacheScope version, preset, power and thermal conditions, "
+           "and core class where pinning is available. Repeat the run three times to inspect variation.</p>"
            "</section>";
 
     out << "</div></body></html>";
-}
-
-std::filesystem::path unique_path(const std::filesystem::path& directory,
-                                  const std::string& stem,
-                                  const std::string& extension) {
-    std::filesystem::path candidate = directory / (stem + extension);
-    int suffix = 2;
-    std::error_code ec;
-    while (std::filesystem::exists(candidate, ec) && suffix < 1000) {
-        candidate = directory / (stem + "_" + std::to_string(suffix) + extension);
-        ++suffix;
-    }
-    return candidate;
 }
 
 } // namespace
@@ -793,32 +814,64 @@ std::filesystem::path unique_path(const std::filesystem::path& directory,
 ReportPaths write_reports(const BenchmarkResult& result,
                           const std::filesystem::path& output_directory,
                           ReportFormat formats) {
-    std::error_code ec;
-    std::filesystem::create_directories(output_directory, ec);
-    if (ec && !std::filesystem::exists(output_directory)) {
-        throw std::runtime_error("could not create report directory: " + ec.message());
-    }
-
-    std::string stem = "cachescope_" + compact_timestamp(result.timestamp_utc);
+    if (formats == ReportFormat::none) return {};
+    std::filesystem::create_directories(output_directory);
+    std::string base = "cachescope_" + sanitize_stem(compact_timestamp(result.timestamp_utc));
     const auto label_part = sanitize_stem(result.label);
-    if (!label_part.empty()) stem += "_" + label_part;
+    if (!label_part.empty()) base += "_" + label_part;
+
+    // A directory creation is atomic across processes. Reserve the stem for
+    // all formats, including ones a different export may have selected.
+    std::filesystem::path staging;
+    std::string stem;
+    for (unsigned suffix = 1; suffix < 10'000; ++suffix) {
+        const auto candidate = suffix == 1 ? base : base + "_" + std::to_string(suffix);
+        const auto reservation = output_directory / ("." + candidate + ".pending");
+        if (!std::filesystem::create_directory(reservation)) continue;
+        staging = reservation;
+        stem = candidate;
+        bool occupied = false;
+        for (const auto* ext : {".json", ".csv", ".html", ".md"}) {
+            std::error_code error;
+            occupied |= std::filesystem::exists(output_directory / (candidate + ext), error) || bool(error);
+        }
+        if (!occupied) break;
+        std::filesystem::remove(staging);
+        staging.clear();
+    }
+    if (staging.empty()) throw std::runtime_error("could not reserve a unique report filename");
 
     ReportPaths paths;
     auto emit = [&](ReportFormat format, const char* extension, auto&& writer) {
         if (!has_format(formats, format)) return std::filesystem::path{};
-        const auto path = unique_path(output_directory, stem, extension);
+        const auto path = staging / (stem + extension);
         std::ofstream out(path, std::ios::binary);
         if (!out) throw std::runtime_error("could not open report file: " + path.string());
+        out.imbue(std::locale::classic());
         writer(out);
-        out.flush();
+        out.close();
         if (!out) throw std::runtime_error("could not write report file: " + path.string());
-        return path;
+        return output_directory / path.filename();
     };
-
-    paths.json = emit(ReportFormat::json, ".json", [&](std::ostream& o) { write_json(o, result); });
-    paths.csv = emit(ReportFormat::csv, ".csv", [&](std::ostream& o) { write_csv(o, result); });
-    paths.html = emit(ReportFormat::html, ".html", [&](std::ostream& o) { write_html(o, result); });
-    paths.markdown = emit(ReportFormat::markdown, ".md", [&](std::ostream& o) { write_markdown(o, result); });
+    std::vector<const std::filesystem::path*> published;
+    published.reserve(4);
+    try {
+        paths.json = emit(ReportFormat::json, ".json", [&](std::ostream& o) { write_json(o, result); });
+        paths.csv = emit(ReportFormat::csv, ".csv", [&](std::ostream& o) { write_csv(o, result); });
+        paths.html = emit(ReportFormat::html, ".html", [&](std::ostream& o) { write_html(o, result); });
+        paths.markdown = emit(ReportFormat::markdown, ".md", [&](std::ostream& o) { write_markdown(o, result); });
+        for (const auto* path : {&paths.json, &paths.csv, &paths.html, &paths.markdown}) {
+            if (path->empty()) continue;
+            std::filesystem::rename(staging / path->filename(), *path);
+            published.push_back(path);
+        }
+        std::filesystem::remove(staging);
+    } catch (...) {
+        std::error_code error;
+        for (const auto* path : published) std::filesystem::remove(*path, error);
+        std::filesystem::remove_all(staging, error);
+        throw;
+    }
     return paths;
 }
 

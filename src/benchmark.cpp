@@ -127,10 +127,6 @@ const CacheInfo* representative_cache(const SystemInfo& system, int level) {
     return best;
 }
 
-std::uint64_t round_to_64(std::uint64_t value) {
-    return std::max<std::uint64_t>(64, (value + 63ull) & ~63ull);
-}
-
 std::string utc_timestamp() {
     const std::time_t now = std::time(nullptr);
     std::tm tm{};
@@ -344,7 +340,7 @@ std::uint32_t representative_line_size(const SystemInfo& system) {
             line = std::max(line, c.line_size_bytes);
         }
     }
-    if (line < sizeof(std::uint32_t) || line > 4096) line = 64;
+    if (line < 8 || line > 4096 || !std::has_single_bit(line)) line = 64;
     return line;
 }
 
@@ -354,7 +350,7 @@ std::uint32_t representative_line_size(const SystemInfo& system) {
 
 SweepPoint benchmark_latency(std::uint64_t bytes, const BenchmarkConfig& config, std::uint32_t line_size) {
     const std::size_t stride = std::max<std::size_t>(sizeof(std::uint32_t), line_size);
-    const auto elements = static_cast<std::size_t>(std::max<std::uint64_t>(64, bytes / stride));
+    const auto elements = static_cast<std::size_t>(bytes / stride);
     const std::size_t actual = elements * stride;
     const std::size_t alignment = std::bit_ceil(std::max<std::size_t>(64, stride));
     AlignedBuffer storage(actual, alignment);
@@ -452,9 +448,9 @@ std::vector<SweepPoint> benchmark_line_probe(std::uint64_t bytes,
                                              const BenchmarkConfig& config,
                                              const std::function<bool()>& tick) {
     const std::size_t region_stride =
-        std::bit_ceil(std::max<std::size_t>(512, static_cast<std::size_t>(reported_line) * 4));
-    const auto requested_regions =
-        static_cast<std::size_t>(std::max<std::uint64_t>(1024, bytes / region_stride));
+        std::bit_ceil(std::max<std::size_t>(1024, static_cast<std::size_t>(reported_line) * 4));
+    const auto requested_regions = static_cast<std::size_t>(bytes / region_stride);
+    if (requested_regions < 32) return {};
     const std::size_t regions = std::bit_floor(requested_regions);
     const std::size_t actual = regions * region_stride;
     AlignedBuffer storage(actual, std::bit_ceil(std::max<std::size_t>(64, region_stride)));
@@ -501,7 +497,7 @@ std::vector<SweepPoint> benchmark_line_probe(std::uint64_t bytes,
 std::vector<SweepPoint> benchmark_stride(std::uint64_t bytes,
                                          const BenchmarkConfig& config,
                                          const std::function<bool()>& tick) {
-    const auto actual = static_cast<std::size_t>(std::max<std::uint64_t>(64 * 1024, bytes));
+    const auto actual = static_cast<std::size_t>(bytes);
     AlignedBuffer buffer(actual, 4096);
     auto* data = buffer.as<std::byte>();
     for (std::size_t i = 0; i < actual; ++i) {
@@ -509,7 +505,7 @@ std::vector<SweepPoint> benchmark_stride(std::uint64_t bytes,
     }
 
     std::vector<SweepPoint> points;
-    for (std::size_t stride = 4; stride <= 2048; stride *= 2) {
+    for (std::size_t stride = 4; stride <= 2048 && stride <= actual; stride *= 2) {
         const auto m = measure_kernel(
             [&](std::uint64_t seed) {
                 const std::size_t offset = static_cast<std::size_t>(seed % stride);
@@ -532,10 +528,9 @@ std::vector<SweepPoint> benchmark_stride(std::uint64_t bytes,
 
 // Conflict-miss / associativity probe.
 //
-// Blocks spaced by a power-of-two `stride` all map to the same set of a cache
-// whose (size / ways) equals that stride. Chasing N such blocks therefore hits
-// while N <= ways and starts missing on every access once N exceeds ways, which
-// makes the number of ways directly observable as a latency knee.
+// For simple modulo indexing, size / ways is the spacing between addresses in
+// the same set. The sweep is an empirical conflict test; a different index
+// function, physical page placement or replacement policy can change its knee.
 std::vector<SweepPoint> benchmark_associativity(std::size_t stride,
                                                 std::size_t max_blocks,
                                                 const BenchmarkConfig& config,
@@ -570,35 +565,36 @@ std::vector<SweepPoint> benchmark_associativity(std::size_t stride,
 
 // TLB reach probe.
 //
-// One cache line is touched per page, so the resident *data* stays small while
-// the number of distinct pages grows. Latency knees therefore expose the
-// first- and second-level data TLB, not the data caches. The extra line-sized
-// offset keeps successive blocks off a single cache set, which would otherwise
-// turn this into a conflict-miss experiment.
+// Select one aligned node in each base-page slot. Rotate its in-page offset
+// to reduce accidental cache conflicts. The cycle stores byte offsets.
 std::vector<SweepPoint> benchmark_tlb(std::uint64_t page_size,
+                                      std::uint32_t line_size,
                                       std::size_t max_pages,
                                       const BenchmarkConfig& config,
                                       const std::function<bool()>& tick) {
-    const std::size_t stride = static_cast<std::size_t>(page_size) + 64;
-    AlignedBuffer storage(stride * max_pages, 4096);
+    const auto page = static_cast<std::size_t>(page_size);
+    const auto lines_per_page = page / line_size;
+    const auto node_offset = [&](std::size_t i) {
+        return static_cast<std::uint32_t>(i * page + (i % lines_per_page) * line_size);
+    };
+    AlignedBuffer storage(page * max_pages, page);
     auto* raw = storage.as<std::byte>();
-    std::memset(raw, 0, stride * max_pages);
 
     std::vector<SweepPoint> points;
     for (std::size_t pages = 8; pages <= max_pages; pages *= 2) {
         auto next = make_random_cycle(pages, 0x71B70B5Eull ^ pages);
         for (std::size_t i = 0; i < pages; ++i) {
-            *reinterpret_cast<std::uint32_t*>(raw + i * stride) = next[i];
+            *reinterpret_cast<std::uint32_t*>(raw + node_offset(i)) = node_offset(next[i]);
         }
         const std::size_t steps = chase_steps(pages);
         const auto m = measure_kernel(
             [&](std::uint64_t seed) {
-                return pointer_chase(raw, stride, steps, static_cast<std::uint32_t>(seed % pages));
+                return pointer_chase(raw, 1, steps, node_offset(static_cast<std::size_t>(seed % pages)));
             },
             steps, 0, config);
         SweepPoint p;
-        p.working_set_bytes = pages * stride;
-        p.stride_bytes = stride;
+        p.working_set_bytes = pages * page;
+        p.stride_bytes = page;
         p.element_count = pages;
         p.ns_per_access = m.ns_per_access;
         p.operations_per_sample = m.operations;
@@ -612,87 +608,88 @@ std::vector<SweepPoint> benchmark_tlb(std::uint64_t page_size,
 // Cache-coherence / false-sharing probe
 // ---------------------------------------------------------------------------
 
-struct alignas(64) PaddedAtomic {
+constexpr std::size_t kCoherenceAlignment = 256;
+struct alignas(kCoherenceAlignment) PaddedAtomic {
     std::atomic<std::uint64_t> value{0};
-    char padding[64 - sizeof(std::atomic<std::uint64_t>)]{};
+};
+
+struct alignas(kCoherenceAlignment) SharedLine {
+    std::atomic<std::uint64_t> first{0};
+    std::atomic<std::uint64_t> second{0};
 };
 
 double run_contended(std::atomic<std::uint64_t>* a,
                      std::atomic<std::uint64_t>* b,
                      std::uint64_t iterations,
-                     int cpu_a,
                      int cpu_b,
-                     bool pin) {
-    std::atomic<int> ready{0};
+                     bool pin,
+                     bool& all_pinned) {
+    std::atomic<bool> ready{false};
     std::atomic<bool> go{false};
-
-    auto worker = [&](std::atomic<std::uint64_t>* target, int cpu) {
-        if (pin) detail::pin_current_thread(cpu);
-        ready.fetch_add(1, std::memory_order_release);
+    Clock::time_point finish_b;
+    auto increment = [iterations](std::atomic<std::uint64_t>* target) {
+        for (std::uint64_t i = 0; i < iterations; ++i) target->fetch_add(1, std::memory_order_relaxed);
+    };
+    std::thread worker([&] {
+        if (pin && !detail::pin_current_thread(cpu_b)) all_pinned = false;
+        ready.store(true, std::memory_order_release);
         while (!go.load(std::memory_order_acquire)) {
         }
-        for (std::uint64_t i = 0; i < iterations; ++i) {
-            target->fetch_add(1, std::memory_order_relaxed);
-        }
-    };
-
-    std::thread t1(worker, a, cpu_a);
-    std::thread t2(worker, b, cpu_b);
-    while (ready.load(std::memory_order_acquire) < 2) {
+        increment(b);
+        finish_b = Clock::now();
+    });
+    while (!ready.load(std::memory_order_acquire)) {
     }
     const auto begin = Clock::now();
     go.store(true, std::memory_order_release);
-    t1.join();
-    t2.join();
-    const auto end = Clock::now();
-    const double ns = std::chrono::duration<double, std::nano>(end - begin).count();
+    increment(a);
+    const auto finish_a = Clock::now();
+    worker.join();
+    const double ns = std::chrono::duration<double, std::nano>(std::max(finish_a, finish_b) - begin).count();
     return ns / static_cast<double>(iterations * 2);
 }
 
-double run_uncontended(std::atomic<std::uint64_t>* a, std::uint64_t iterations, int cpu, bool pin) {
-    double result = 0.0;
-    std::thread t([&]() {
-        if (pin) detail::pin_current_thread(cpu);
-        const auto begin = Clock::now();
-        for (std::uint64_t i = 0; i < iterations; ++i) a->fetch_add(1, std::memory_order_relaxed);
-        const auto end = Clock::now();
-        result = std::chrono::duration<double, std::nano>(end - begin).count() /
-                 static_cast<double>(iterations);
-    });
-    t.join();
-    return result;
+double run_uncontended(std::atomic<std::uint64_t>& a, std::uint64_t iterations) {
+    const auto begin = Clock::now();
+    for (std::uint64_t i = 0; i < iterations; ++i) a.fetch_add(1, std::memory_order_relaxed);
+    return std::chrono::duration<double, std::nano>(Clock::now() - begin).count() /
+           static_cast<double>(iterations);
 }
 
 // Store-to-observe round trip between two logical CPUs. Both threads always
 // make progress, so this cannot deadlock even if one is descheduled.
-double run_ping_pong(PaddedAtomic& x, PaddedAtomic& y, std::uint64_t rounds, int cpu_a, int cpu_b, bool pin) {
+double run_ping_pong(PaddedAtomic& x, PaddedAtomic& y, std::uint64_t rounds, int cpu_b,
+                     bool pin, bool& all_pinned) {
     x.value.store(0, std::memory_order_relaxed);
     y.value.store(0, std::memory_order_relaxed);
-    std::atomic<int> ready{0};
+    std::atomic<bool> ready{false};
     std::atomic<bool> go{false};
 
+    auto await_turn = [](const std::atomic<std::uint64_t>& value, std::uint64_t turn) {
+        unsigned spins = 0;
+        while (value.load(std::memory_order_acquire) < turn) {
+            // If scheduling places both workers on one CPU, let the peer run.
+            if (++spins % 1024 == 0) std::this_thread::yield();
+        }
+    };
     std::thread responder([&]() {
-        if (pin) detail::pin_current_thread(cpu_b);
-        ready.fetch_add(1, std::memory_order_release);
+        if (pin && !detail::pin_current_thread(cpu_b)) all_pinned = false;
+        ready.store(true, std::memory_order_release);
         while (!go.load(std::memory_order_acquire)) {
         }
         for (std::uint64_t i = 1; i <= rounds; ++i) {
-            while (x.value.load(std::memory_order_acquire) < i) {
-            }
+            await_turn(x.value, i);
             y.value.store(i, std::memory_order_release);
         }
     });
 
-    if (pin) detail::pin_current_thread(cpu_a);
-    ready.fetch_add(1, std::memory_order_release);
-    while (ready.load(std::memory_order_acquire) < 2) {
+    while (!ready.load(std::memory_order_acquire)) {
     }
     const auto begin = Clock::now();
     go.store(true, std::memory_order_release);
     for (std::uint64_t i = 1; i <= rounds; ++i) {
         x.value.store(i, std::memory_order_release);
-        while (y.value.load(std::memory_order_acquire) < i) {
-        }
+        await_turn(y.value, i);
     }
     const auto end = Clock::now();
     responder.join();
@@ -704,11 +701,6 @@ CoherencyPair measure_pair(const std::string& label,
                            int cpu_b,
                            bool pin,
                            const BenchmarkConfig& config) {
-    // Two atomics inside one 64-byte line, versus one per line.
-    struct alignas(128) SharedLine {
-        std::atomic<std::uint64_t> first{0};
-        std::atomic<std::uint64_t> second{0};
-    };
     SharedLine shared;
     PaddedAtomic padded_a;
     PaddedAtomic padded_b;
@@ -720,18 +712,19 @@ CoherencyPair measure_pair(const std::string& label,
     const int samples = std::max(3, std::min(config.samples, 7));
 
     std::vector<double> shared_ns, padded_ns, single_ns, pingpong_ns;
+    bool all_pinned = pin;
     for (int s = 0; s < samples; ++s) {
-        shared_ns.push_back(run_contended(&shared.first, &shared.second, iterations, cpu_a, cpu_b, pin));
-        padded_ns.push_back(run_contended(&padded_a.value, &padded_b.value, iterations, cpu_a, cpu_b, pin));
-        single_ns.push_back(run_uncontended(&padded_a.value, iterations, cpu_a, pin));
-        pingpong_ns.push_back(run_ping_pong(ping, pong, rounds, cpu_a, cpu_b, pin));
+        shared_ns.push_back(run_contended(&shared.first, &shared.second, iterations, cpu_b, pin, all_pinned));
+        padded_ns.push_back(run_contended(&padded_a.value, &padded_b.value, iterations, cpu_b, pin, all_pinned));
+        single_ns.push_back(run_uncontended(padded_a.value, iterations));
+        pingpong_ns.push_back(run_ping_pong(ping, pong, rounds, cpu_b, pin, all_pinned));
     }
 
     CoherencyPair pair;
     pair.label = label;
     pair.cpu_a = cpu_a;
     pair.cpu_b = cpu_b;
-    pair.pinned = pin;
+    pair.pinned = all_pinned;
     pair.shared_line_ns = compute_statistics(std::move(shared_ns));
     pair.padded_line_ns = compute_statistics(std::move(padded_ns));
     pair.single_thread_ns = compute_statistics(std::move(single_ns));
@@ -1059,6 +1052,15 @@ BenchmarkConfig preset_config(std::string_view name) {
 }
 
 std::vector<std::uint64_t> make_working_set_sizes(const SystemInfo& system, const BenchmarkConfig& config) {
+    const auto requested_minimum = std::max<std::uint64_t>(1024, config.minimum_working_set_bytes);
+    if (requested_minimum > kMaxWorkingSetBytes || config.maximum_working_set_bytes > kMaxWorkingSetBytes) {
+        throw std::invalid_argument("working set exceeds this build's limit of " + format_bytes(kMaxWorkingSetBytes));
+    }
+    const std::uint64_t alignment = std::max<std::uint64_t>(64, 2 * representative_line_size(system));
+    const auto align_up = [alignment](std::uint64_t bytes) {
+        return (bytes + alignment - 1) & ~(alignment - 1);
+    };
+    const auto minimum = align_up(requested_minimum);
     std::uint64_t maximum = config.maximum_working_set_bytes;
     if (maximum == 0) {
         const std::uint64_t l3 = largest_cache(system, 3);
@@ -1067,7 +1069,7 @@ std::vector<std::uint64_t> make_working_set_sizes(const SystemInfo& system, cons
         const std::uint64_t baseline =
             config.preset == "deep" ? 256ull * 1024ull * 1024ull : 128ull * 1024ull * 1024ull;
         const std::uint64_t multiple = config.preset == "deep" ? 4 : 2;
-        maximum = std::max(baseline, largest > 0 ? largest * multiple : 0);
+        maximum = std::max(baseline, std::min(largest, kMaxWorkingSetBytes) * multiple);
 
         const std::uint64_t cap = sizeof(void*) == 4
                                       ? 192ull * 1024ull * 1024ull
@@ -1075,21 +1077,25 @@ std::vector<std::uint64_t> make_working_set_sizes(const SystemInfo& system, cons
                                                                  : 256ull * 1024ull * 1024ull);
         maximum = std::min(maximum, cap);
 
-        // Never sweep so far that the machine starts paging: peak residency is
-        // roughly one working set, and swapping would measure the disk.
+        // Limit automatic memory use relative to the installed RAM. Current
+        // system load and container limits can still affect memory pressure.
         if (system.total_ram_bytes > 0) {
             const std::uint64_t ram_cap =
                 std::max<std::uint64_t>(8ull * 1024ull * 1024ull, system.total_ram_bytes / 8);
             maximum = std::min(maximum, ram_cap);
         }
+        maximum = std::max(maximum, minimum);
     }
-    maximum = std::max(maximum, config.minimum_working_set_bytes);
+    maximum &= ~(alignment - 1);
+    if (maximum < minimum) {
+        throw std::invalid_argument("working-set maximum is below the aligned minimum");
+    }
 
     std::set<std::uint64_t> sizes;
     const double factor = std::sqrt(2.0);
-    double current = static_cast<double>(config.minimum_working_set_bytes);
+    double current = static_cast<double>(minimum);
     while (current <= static_cast<double>(maximum) * 1.001) {
-        sizes.insert(std::min(maximum, round_to_64(static_cast<std::uint64_t>(std::llround(current)))));
+        sizes.insert(std::min(maximum, align_up(static_cast<std::uint64_t>(std::llround(current)))));
         current *= factor;
     }
     sizes.insert(maximum);
@@ -1098,11 +1104,11 @@ std::vector<std::uint64_t> make_working_set_sizes(const SystemInfo& system, cons
     // never hidden between two geometric steps.
     for (int level = 1; level <= 3; ++level) {
         const auto cache = largest_cache(system, level);
-        if (cache == 0) continue;
+        if (cache == 0 || cache > kMaxWorkingSetBytes * 2) continue;
         for (const double ratio : {0.50, 0.75, 1.00, 1.25, 1.50, 2.00}) {
             const auto candidate =
-                round_to_64(static_cast<std::uint64_t>(std::llround(static_cast<double>(cache) * ratio)));
-            if (candidate >= config.minimum_working_set_bytes && candidate <= maximum) {
+                align_up(static_cast<std::uint64_t>(std::llround(static_cast<double>(cache) * ratio)));
+            if (candidate >= minimum && candidate <= maximum) {
                 sizes.insert(candidate);
             }
         }
@@ -1138,6 +1144,10 @@ bool validate_single_cycle(const std::vector<std::uint32_t>& next) {
 }
 
 BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& progress) {
+    if (config.samples > 100 || config.warmup_samples > 100 ||
+        !std::isfinite(config.target_sample_ms) || config.target_sample_ms > 1000.0) {
+        throw std::invalid_argument("use at most 100 samples and warmups, with a finite target of at most 1000 ms");
+    }
     if (config.samples < 3) config.samples = 3;
     if (config.warmup_samples < 0) config.warmup_samples = 0;
     if (config.target_sample_ms < 0.25) config.target_sample_ms = 0.25;
@@ -1150,9 +1160,23 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
     result.system = detect_system();
     result.label = config.label.empty() ? result.system.cpu_name : config.label;
 
+    // Query the eligible set before restricting this thread. Linux reports
+    // the calling thread's current mask, including any outer cpuset limits.
+    const auto& cpus = result.system.eligible_cpus;
+    detail::ScopedAffinity affinity;
     if (config.pin_thread) {
         if (result.system.affinity_supported) {
-            if (!detail::apply_affinity(result.system, config.preferred_cpu)) {
+            const int chosen = config.preferred_cpu >= 0 ? config.preferred_cpu : (cpus.empty() ? -1 : cpus.front());
+            if (config.preferred_cpu >= 0 && std::find(cpus.begin(), cpus.end(), chosen) == cpus.end()) {
+                throw std::invalid_argument("requested CPU " + std::to_string(chosen) +
+                                            " is outside this thread's available CPU set");
+            }
+            if (affinity.bind(chosen)) {
+                result.system.affinity_applied = true;
+                result.system.pinned_cpu = chosen;
+                detail::select_cache_geometry(result.system, chosen);
+                result.system.cpu_mhz_start = detail::current_cpu_mhz(chosen);
+            } else {
                 result.warnings.emplace_back(
                     "CPU affinity was requested but could not be applied; scheduler migration can "
                     "increase noise.");
@@ -1186,11 +1210,10 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
 
     const auto sizes = make_working_set_sizes(result.system, config);
     const auto line_size = representative_line_size(result.system);
-    const auto page_size = result.system.page_size_bytes ? result.system.page_size_bytes : 4096ull;
+    const auto page_size = result.system.page_size_bytes;
 
     // Probe sizes are bounded independently of the sweep ceiling.
-    const std::uint64_t probe_bytes =
-        std::min<std::uint64_t>(sizes.empty() ? 16ull * 1024 * 1024 : sizes.back(), 64ull * 1024 * 1024);
+    const std::uint64_t probe_bytes = std::min<std::uint64_t>(sizes.back(), 64ull * 1024 * 1024);
 
     // The line-pair probe needs a working set that misses the inner caches but
     // still lands in a cache. Run it against DRAM and the neighbouring line is
@@ -1200,24 +1223,37 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
     const std::uint64_t l2 = largest_cache(result.system, 2);
     std::uint64_t line_probe_bytes = 4ull * 1024 * 1024;
     if (l3 > 0) line_probe_bytes = l3 / 2;
-    else if (l2 > 0) line_probe_bytes = l2 * 2;
-    line_probe_bytes = std::clamp<std::uint64_t>(line_probe_bytes, 1ull * 1024 * 1024,
-                                                 std::min<std::uint64_t>(32ull * 1024 * 1024, probe_bytes));
+    else if (l2 > 0) line_probe_bytes = std::min(l2, probe_bytes);
+    line_probe_bytes = std::min(probe_bytes, std::max<std::uint64_t>(line_probe_bytes, 1024 * 1024));
 
     const std::array<std::size_t, 4> assoc_strides{4096, 32768, 262144, 2097152};
-    const std::size_t assoc_max_blocks = 24;
-    const std::size_t tlb_max_pages = sizeof(void*) == 4 ? 2048 : 8192;
+    const auto assoc_limit = [probe_bytes](std::size_t stride) {
+        return static_cast<std::size_t>(std::min<std::uint64_t>(24, probe_bytes / stride));
+    };
+    const auto tlb_max_pages = std::has_single_bit(page_size) && page_size >= line_size
+                                   ? std::min<std::uint64_t>(sizeof(void*) == 4 ? 2048 : 8192, probe_bytes / page_size)
+                                   : 0;
     std::size_t tlb_steps = 0;
     for (std::size_t p = 8; p <= tlb_max_pages; p *= 2) ++tlb_steps;
 
+    const bool pinned_pair = result.system.affinity_applied && cpus.size() >= 2;
+    const bool scheduler_pair = !result.system.affinity_applied &&
+                                (!result.system.affinity_supported || cpus.size() >= 2) &&
+                                result.system.logical_cpus >= 2;
+    const bool run_coherency = config.include_coherency_probe && (pinned_pair || scheduler_pair) &&
+                               line_size >= 2 * sizeof(std::atomic<std::uint64_t>) &&
+                               line_size <= kCoherenceAlignment && std::atomic<std::uint64_t>::is_always_lock_free;
     int total = static_cast<int>(sizes.size()) * (3 + (config.include_copy ? 1 : 0));
-    if (config.include_line_probe) total += 18;
-    if (config.include_stride_probe) total += 10;
+    if (config.include_line_probe &&
+        line_probe_bytes / std::bit_ceil(std::max<std::size_t>(1024, line_size * 4u)) >= 32) total += 18;
+    if (config.include_stride_probe) total += static_cast<int>(std::bit_width(std::min<std::uint64_t>(2048, probe_bytes))) - 2;
     if (config.include_associativity_probe) {
-        total += static_cast<int>(assoc_strides.size() * assoc_max_blocks);
+        for (const auto stride : assoc_strides) {
+            if (const auto blocks = assoc_limit(stride); blocks >= 4) total += static_cast<int>(blocks);
+        }
     }
     if (config.include_tlb_probe) total += static_cast<int>(tlb_steps);
-    if (config.include_coherency_probe) total += 2;
+    if (run_coherency) total += pinned_pair && cpus.size() >= 4 ? 2 : 1;
 
     int completed = 0;
     bool cancelled = false;
@@ -1277,7 +1313,8 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
             result.experimental.line_size_bytes = infer_line_size(line.points);
             if (result.experimental.line_size_bytes == 0) {
                 result.warnings.emplace_back(
-                    "The experimental cache-line transition was not decisive; prefer the reported line size.");
+                line.points.empty() ? "Line-pair probe skipped: the memory limit is too small."
+                                    : "The experimental cache-line transition was not decisive.");
             } else if (line_size != 0 && result.experimental.line_size_bytes != line_size) {
                 result.warnings.emplace_back(
                     "The experimental line transition differs from the reported line size; adjacent-line "
@@ -1305,13 +1342,15 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
     if (config.include_associativity_probe && !cancelled) {
         for (const auto stride : assoc_strides) {
             if (cancelled) break;
+            const auto blocks = assoc_limit(stride);
+            if (blocks < 4) continue;
             try {
                 SweepSeries assoc;
                 assoc.id = "assoc_" + std::to_string(stride);
                 assoc.title = "Conflict-miss probe, " + format_bytes(stride) + " stride";
                 assoc.x = XAxis::blocks;
                 assoc.y = YAxis::ns_per_access;
-                assoc.points = benchmark_associativity(stride, assoc_max_blocks, config, [&] {
+                assoc.points = benchmark_associativity(stride, blocks, config, [&] {
                     return report("associativity probe", format_bytes(stride) + " stride");
                 });
                 const auto ways = detect_knee(assoc, 1.6);
@@ -1328,11 +1367,11 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
         }
     }
 
-    if (config.include_tlb_probe && !cancelled) {
+    if (config.include_tlb_probe && !cancelled && tlb_max_pages >= 8) {
         try {
             SweepSeries tlb{"tlb", "TLB reach probe (one line per page)", XAxis::pages,
                             YAxis::ns_per_access, {}};
-            tlb.points = benchmark_tlb(page_size, tlb_max_pages, config,
+            tlb.points = benchmark_tlb(page_size, line_size, static_cast<std::size_t>(tlb_max_pages), config,
                                        [&] { return report("TLB probe", "one line per page"); });
             result.experimental.tlb_reach_pages = detect_knee(tlb, 1.5);
             if (!tlb.points.empty()) result.series.push_back(std::move(tlb));
@@ -1341,31 +1380,35 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
         }
     }
 
-    if (config.include_coherency_probe && !cancelled && result.system.logical_cpus >= 2) {
-        const auto cpus = detail::allowed_cpus();
-        const bool pin = result.system.affinity_supported && config.pin_thread && cpus.size() >= 2;
-        if (cpus.size() >= 2) {
-            const int cpu_a = cpus.front();
-            result.coherency.pairs.push_back(measure_pair(
-                "adjacent CPU (often an SMT sibling)", cpu_a, cpus[1], pin, config));
-            report("coherency probe", "adjacent CPU");
-            if (cpus.size() >= 4) {
-                result.coherency.pairs.push_back(
-                    measure_pair("distant CPU (different physical core)", cpu_a, cpus.back(), pin, config));
-                report("coherency probe", "distant CPU");
+    if (run_coherency && !cancelled) {
+        try {
+            const int cpu_a = result.system.pinned_cpu;
+            const auto partner = [cpu_a](int cpu) { return cpu != cpu_a; };
+            const int first = pinned_pair ? *std::find_if(cpus.begin(), cpus.end(), partner) : -1;
+            const int last = pinned_pair ? *std::find_if(cpus.rbegin(), cpus.rend(), partner) : -1;
+            auto measure = [&](const char* label, int cpu_b) {
+                result.coherency.pairs.push_back(measure_pair(label, cpu_a, cpu_b, pinned_pair, config));
+                result.coherency.measured = true;
+                return report("coherency probe", label);
+            };
+            if (measure(pinned_pair ? "Lowest eligible partner ID" : "Scheduler placement", first) &&
+                pinned_pair && cpus.size() >= 4 && last != first) {
+                measure("Highest eligible partner ID", last);
             }
-            result.coherency.measured = true;
-            if (!pin) {
-                result.warnings.emplace_back(
-                    "The coherency probe could not pin its worker threads; the operating system chose "
-                    "where they ran, so the CPU pair labels are indicative only.");
+            if (std::any_of(result.coherency.pairs.begin(), result.coherency.pairs.end(),
+                            [](const CoherencyPair& pair) { return !pair.pinned; })) {
+                result.warnings.emplace_back("One or more coherence measurements used scheduler placement. "
+                                             "CPU IDs describe requested placement when available.");
             }
+        } catch (const std::system_error& error) {
+            result.warnings.push_back(std::string("Coherence worker failed: ") + error.what());
         }
-        // Re-pin the main thread: the probe threads are separate, but on some
-        // platforms the pool used above can perturb the caller's placement.
-        if (result.system.affinity_applied) detail::pin_current_thread(result.system.pinned_cpu);
+    } else if (config.include_coherency_probe && !cancelled) {
+        result.warnings.emplace_back("Coherence probe skipped: it needs two eligible CPUs, lock-free "
+                                     "64-bit atomics and a compatible cache-line size.");
     }
 
+    result.cancelled = cancelled;
     if (cancelled) {
         result.warnings.emplace_back("The run was cancelled; partial results are reported.");
     }
@@ -1373,8 +1416,7 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
     result.system.cpu_mhz_end = detail::current_cpu_mhz(result.system.pinned_cpu);
     result.system.cpu_mhz_peak = std::max({result.system.cpu_mhz_peak, result.system.cpu_mhz_start,
                                            result.system.cpu_mhz_end});
-    // Cycle counts use the highest clock observed under load, which is the one
-    // the measured code actually ran at.
+    // Clock snapshots are only a rough conversion factor for estimated cycles.
     const double ghz = result.system.cpu_mhz_peak / 1000.0;
     if (result.system.cpu_mhz_peak > 0.0 && result.system.cpu_mhz_start > 0.0) {
         const double spread =
@@ -1392,10 +1434,6 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
             "and no cycle counts.");
     }
 
-    // If the OS never moved its reported clock, it is handing back a nominal
-    // value. The core almost certainly boosted above it under load, which makes
-    // every derived cycle count a lower bound. Say so instead of implying
-    // precision that is not there.
     result.system.cpu_mhz_max = detail::maximum_cpu_mhz(result.system.pinned_cpu);
     if (result.system.cpu_mhz_peak > 0.0 && result.system.cpu_mhz_max > result.system.cpu_mhz_peak * 1.05 &&
         result.system.cpu_mhz_peak <= result.system.cpu_mhz_start * 1.01) {
@@ -1403,8 +1441,7 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
         message << "The OS reported a static core clock of " << static_cast<long long>(result.system.cpu_mhz_peak)
                 << " MHz even under load, while the hardware maximum is "
                 << static_cast<long long>(result.system.cpu_mhz_max)
-                << " MHz. Nanosecond values are measured directly and are unaffected, but cycle counts "
-                   "assume the static value and are therefore a lower bound.";
+                << " MHz. The cycle estimate uses the static OS value and may differ from actual core cycles.";
         result.warnings.push_back(message.str());
     }
 
@@ -1420,8 +1457,7 @@ BenchmarkResult run_benchmark(BenchmarkConfig config, const ProgressCallback& pr
         if (distinct.size() > 1) {
             result.warnings.push_back(
                 "This CPU reports more than one L" + std::to_string(level) +
-                " geometry, which means it has more than one core type. Results depend on which core "
-                "class the run was pinned to; use --cpu to compare like with like.");
+                " geometry. CPU placement affects the interpretation of cache summary points.");
             break;
         }
     }

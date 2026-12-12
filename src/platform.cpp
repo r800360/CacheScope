@@ -280,14 +280,13 @@ std::string read_first_line(const std::filesystem::path& path) {
     return trim(line);
 }
 
-std::vector<CacheInfo> detect_linux_caches() {
+std::vector<CacheInfo> detect_linux_caches(int cpu) {
     std::vector<CacheInfo> result;
-    const std::filesystem::path base = "/sys/devices/system/cpu/cpu0/cache";
+    const std::filesystem::path base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache";
     std::error_code ec;
-    if (!std::filesystem::exists(base, ec)) return result;
 
-    for (const auto& entry : std::filesystem::directory_iterator(base, ec)) {
-        if (ec || !entry.is_directory()) continue;
+    for (std::filesystem::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& entry = *it;
         const auto name = entry.path().filename().string();
         if (name.rfind("index", 0) != 0) continue;
 
@@ -412,9 +411,8 @@ std::vector<CacheInfo> detect_apple_caches(std::vector<std::string>& notes) {
             push_apple_cache(caches, 1, CacheType::instruction, (prefix + "l1icachesize").c_str(), line, 1);
             push_apple_cache(caches, 2, CacheType::unified, (prefix + "l2cachesize").c_str(), line, sharing);
         }
-        notes.emplace_back(
-            "Apple heterogeneous CPU: performance and efficiency cores have different cache "
-            "geometry; pin comparisons to the same core class.");
+        notes.emplace_back("macOS reports cache geometry for multiple performance levels. "
+                           "The scheduler chooses placement.");
     }
     if (caches.empty()) {
         push_apple_cache(caches, 1, CacheType::data, "hw.l1dcachesize", line, 1);
@@ -468,23 +466,21 @@ DWORD windows_registry_mhz() {
 // CACHE_RELATIONSHIP grew a GroupCount/GroupMasks[] union in newer Windows SDKs
 // while older SDKs only have a single GroupMask. Detect which shape this SDK
 // provides instead of assuming, so the same source builds against both.
-template <class Cache>
-std::uint32_t cache_sharing_threads(const Cache& cache) {
+template <class Cache, class Visitor>
+void visit_cache_masks(const Cache& cache, Visitor visit) {
     if constexpr (requires { cache.GroupCount; cache.GroupMasks[0].Mask; }) {
         if (cache.GroupCount > 0) {
-            std::uint32_t total = 0;
-            for (WORD i = 0; i < cache.GroupCount; ++i) {
-                total += static_cast<std::uint32_t>(
-                    std::popcount(static_cast<std::uint64_t>(cache.GroupMasks[i].Mask)));
-            }
-            return total;
+            for (WORD i = 0; i < cache.GroupCount; ++i) visit(cache.GroupMasks[i]);
+            return;
         }
     }
-    return static_cast<std::uint32_t>(
-        std::popcount(static_cast<std::uint64_t>(cache.GroupMask.Mask)));
+    visit(cache.GroupMask);
 }
 
-std::vector<CacheInfo> detect_windows_caches() {
+std::vector<CacheInfo> detect_windows_caches(int cpu = -1) {
+    PROCESSOR_NUMBER active{};
+    GetCurrentProcessorNumberEx(&active);
+    const WORD group = active.Group;
     DWORD bytes = 0;
     GetLogicalProcessorInformationEx(RelationCache, nullptr, &bytes);
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0) return {};
@@ -495,16 +491,24 @@ std::vector<CacheInfo> detect_windows_caches() {
     std::vector<CacheInfo> raw;
     std::byte* cursor = storage.data();
     std::byte* const end = storage.data() + bytes;
-    while (cursor < end) {
+    while (end - cursor >= static_cast<std::ptrdiff_t>(offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache))) {
         auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(cursor);
-        if (info->Size == 0 || cursor + info->Size > end) break;
+        if (info->Size == 0 || info->Size > static_cast<std::size_t>(end - cursor)) break;
         if (info->Relationship == RelationCache) {
             const auto& w = info->Cache;
             CacheInfo c;
             c.level = w.Level;
             c.size_bytes = static_cast<std::uint64_t>(w.CacheSize);
             c.line_size_bytes = w.LineSize;
-            c.sharing_threads = cache_sharing_threads(w);
+            bool includes_cpu = cpu < 0;
+            visit_cache_masks(w, [&](const GROUP_AFFINITY& affinity) {
+                c.sharing_threads += static_cast<std::uint32_t>(std::popcount(affinity.Mask));
+                if (cpu >= 0 && affinity.Group == group &&
+                    cpu < static_cast<int>(sizeof(KAFFINITY) * 8) &&
+                    (affinity.Mask & (static_cast<KAFFINITY>(1) << cpu))) {
+                    includes_cpu = true;
+                }
+            });
             // 0xFF means "fully associative" in the Windows API.
             c.associativity_ways =
                 w.Associativity == 0xFF ? 0xFFFFFFFFu : static_cast<std::uint32_t>(w.Associativity);
@@ -515,7 +519,7 @@ std::vector<CacheInfo> detect_windows_caches() {
                 default: c.type = CacheType::unknown; break;
             }
             c.source = GeometrySource::operating_system;
-            if (c.size_bytes > 0) raw.push_back(c);
+            if (includes_cpu && c.size_bytes > 0) raw.push_back(c);
         }
         cursor += info->Size;
     }
@@ -635,16 +639,16 @@ namespace detail {
 std::vector<int> allowed_cpus() {
     std::vector<int> cpus;
 #if defined(_WIN32)
-    const DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    GROUP_AFFINITY thread{};
+    if (!GetThreadGroupAffinity(GetCurrentThread(), &thread)) return cpus;
+    KAFFINITY mask = thread.Mask;
     DWORD_PTR process_mask = 0;
     DWORD_PTR system_mask = 0;
     if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) && process_mask != 0) {
-        for (int cpu = 0; cpu < static_cast<int>(sizeof(DWORD_PTR) * 8); ++cpu) {
-            if (process_mask & (static_cast<DWORD_PTR>(1) << cpu)) cpus.push_back(cpu);
-        }
+        mask &= process_mask;
     }
-    if (cpus.empty()) {
-        for (DWORD cpu = 0; cpu < count; ++cpu) cpus.push_back(static_cast<int>(cpu));
+    for (int cpu = 0; cpu < static_cast<int>(sizeof(KAFFINITY) * 8); ++cpu) {
+        if (mask & (static_cast<KAFFINITY>(1) << cpu)) cpus.push_back(cpu);
     }
 #elif defined(__linux__)
     cpu_set_t allowed;
@@ -655,21 +659,18 @@ std::vector<int> allowed_cpus() {
         }
     }
 #endif
-    if (cpus.empty()) {
-        const unsigned n = std::max(1u, std::thread::hardware_concurrency());
-        for (unsigned cpu = 0; cpu < n; ++cpu) cpus.push_back(static_cast<int>(cpu));
-    }
     return cpus;
 }
 
 bool pin_current_thread(int cpu) {
     if (cpu < 0) return false;
 #if defined(_WIN32)
+    if (cpu >= static_cast<int>(sizeof(KAFFINITY) * 8)) return false;
     GROUP_AFFINITY previous{};
     if (!GetThreadGroupAffinity(GetCurrentThread(), &previous)) return false;
     GROUP_AFFINITY target{};
     target.Group = previous.Group;
-    target.Mask = static_cast<KAFFINITY>(1) << (cpu % static_cast<int>(sizeof(KAFFINITY) * 8));
+    target.Mask = static_cast<KAFFINITY>(1) << cpu;
     return SetThreadGroupAffinity(GetCurrentThread(), &target, nullptr) != 0;
 #elif defined(__linux__)
     if (cpu >= CPU_SETSIZE) return false;
@@ -682,21 +683,50 @@ bool pin_current_thread(int cpu) {
 #endif
 }
 
-bool apply_affinity(SystemInfo& info, int preferred_cpu) {
-    const auto cpus = allowed_cpus();
-    if (cpus.empty()) return false;
-    int chosen = cpus.front();
-    if (preferred_cpu >= 0) {
-        if (std::find(cpus.begin(), cpus.end(), preferred_cpu) != cpus.end()) {
-            chosen = preferred_cpu;
-        } else {
-            chosen = cpus[static_cast<std::size_t>(preferred_cpu) % cpus.size()];
-        }
-    }
-    if (!pin_current_thread(chosen)) return false;
-    info.affinity_applied = true;
-    info.pinned_cpu = chosen;
+struct ScopedAffinity::State {
+#if defined(_WIN32)
+    GROUP_AFFINITY mask{};
+#elif defined(__linux__)
+    cpu_set_t mask{};
+#endif
+};
+
+ScopedAffinity::ScopedAffinity() = default;
+
+ScopedAffinity::~ScopedAffinity() {
+    if (!previous_) return;
+#if defined(_WIN32)
+    SetThreadGroupAffinity(GetCurrentThread(), &previous_->mask, nullptr);
+#elif defined(__linux__)
+    pthread_setaffinity_np(pthread_self(), sizeof(previous_->mask), &previous_->mask);
+#endif
+}
+
+bool ScopedAffinity::bind(int cpu) {
+    if (previous_) return false;
+    auto state = std::make_unique<State>();
+#if defined(_WIN32)
+    if (!GetThreadGroupAffinity(GetCurrentThread(), &state->mask)) return false;
+#elif defined(__linux__)
+    if (pthread_getaffinity_np(pthread_self(), sizeof(state->mask), &state->mask) != 0) return false;
+#endif
+    if (!pin_current_thread(cpu)) return false;
+    previous_ = std::move(state);
     return true;
+}
+
+void select_cache_geometry(SystemInfo& info, int cpu) {
+#if defined(_WIN32)
+    auto local = detect_windows_caches(cpu);
+#elif defined(__linux__)
+    auto local = detect_linux_caches(cpu);
+#else
+    std::vector<CacheInfo> local;
+#endif
+    if (!local.empty()) {
+        info.caches = std::move(local);
+        info.cache_geometry_cpu = cpu;
+    }
 }
 
 #if defined(_WIN32) && defined(CACHESCOPE_HAVE_POWRPROF)
@@ -725,7 +755,7 @@ double current_cpu_mhz(int cpu) {
 #  endif
     return static_cast<double>(windows_registry_mhz());
 #elif defined(__linux__)
-    const int target = cpu >= 0 ? cpu : 0;
+    const int target = cpu >= 0 ? cpu : std::max(0, sched_getcpu());
     const std::string path =
         "/sys/devices/system/cpu/cpu" + std::to_string(target) + "/cpufreq/scaling_cur_freq";
     const auto text = read_first_line(path);
@@ -767,7 +797,7 @@ double maximum_cpu_mhz(int cpu) {
 #  endif
     return 0.0;
 #elif defined(__linux__)
-    const int target = cpu >= 0 ? cpu : 0;
+    const int target = cpu >= 0 ? cpu : std::max(0, sched_getcpu());
     const auto text = read_first_line("/sys/devices/system/cpu/cpu" + std::to_string(target) +
                                       "/cpufreq/cpuinfo_max_freq");
     if (!text.empty()) {
@@ -810,7 +840,7 @@ SystemInfo detect_system() {
     info.affinity_supported = false;
 #elif defined(__linux__)
     info.cpu_name = detect_linux_cpu_name();
-    info.caches = detect_linux_caches();
+    detail::select_cache_geometry(info, std::max(0, sched_getcpu()));
     info.affinity_supported = true;
     collect_linux_notes(info);
 #else
@@ -830,6 +860,7 @@ SystemInfo detect_system() {
     if (info.cpu_name.empty()) info.cpu_name = "unknown CPU";
 
     info.cpu_mhz_start = detail::current_cpu_mhz(info.pinned_cpu);
+    info.eligible_cpus = detail::allowed_cpus();
     return info;
 }
 

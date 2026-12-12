@@ -2,13 +2,17 @@
 #include <cachescope/benchmark.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <locale>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -16,30 +20,37 @@
 namespace cachescope {
 namespace {
 
-std::vector<std::string> parse_csv_line(std::string_view line) {
+std::optional<std::vector<std::string>> read_record(std::istream& input) {
     std::vector<std::string> fields;
     std::string current;
     bool quoted = false;
-    for (std::size_t i = 0; i < line.size(); ++i) {
-        const char c = line[i];
+    bool started = false;
+    char c = 0;
+    while (input.get(c)) {
+        started = true;
         if (quoted) {
-            if (c == '"' && i + 1 < line.size() && line[i + 1] == '"') {
+            if (c == '"' && input.peek() == '"') {
                 current += '"';
-                ++i;
+                input.get();
             } else if (c == '"') {
                 quoted = false;
             } else {
                 current += c;
             }
-        } else if (c == '"') {
+        } else if (c == '"' && current.empty()) {
             quoted = true;
         } else if (c == ',') {
             fields.push_back(std::move(current));
             current.clear();
-        } else if (c != '\r') {
+        } else if (c == '\r' || c == '\n') {
+            if (c == '\r' && input.peek() == '\n') input.get();
+            break;
+        } else {
             current += c;
         }
     }
+    if (quoted) throw std::runtime_error("unterminated quoted CSV field");
+    if (!started) return std::nullopt;
     fields.push_back(std::move(current));
     return fields;
 }
@@ -67,19 +78,16 @@ std::string fixed(double v, int precision = 2) {
 }
 
 std::uint64_t to_u64(const std::string& text) {
-    try {
-        return std::stoull(text);
-    } catch (...) {
-        return 0;
-    }
+    std::uint64_t value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return error == std::errc{} && end == text.data() + text.size() ? value : 0;
 }
 
 double to_double(const std::string& text) {
-    try {
-        return std::stod(text);
-    } catch (...) {
-        return 0.0;
-    }
+    std::istringstream input(text);
+    input.imbue(std::locale::classic());
+    double value = 0.0;
+    return input >> value && input.eof() && std::isfinite(value) ? value : 0.0;
 }
 
 constexpr const char* kPalette[] = {"#2563eb", "#dc2626", "#059669", "#7c3aed",
@@ -87,7 +95,7 @@ constexpr const char* kPalette[] = {"#2563eb", "#dc2626", "#059669", "#7c3aed",
 
 std::string axis_title(const std::string& x_axis) {
     if (x_axis == "stride") return "Offset / stride in bytes (log2)";
-    if (x_axis == "blocks") return "Blocks mapping to the same cache set";
+    if (x_axis == "blocks") return "Blocks in the conflict sweep (log2)";
     if (x_axis == "pages") return "Distinct pages touched (log2)";
     return "Working set (log2 bytes)";
 }
@@ -101,6 +109,7 @@ std::string x_tick_label(const std::string& x_axis, std::uint64_t value) {
 // Representative point on a curve: the sample whose x is closest to `target`.
 const ComparisonPoint* closest(const ComparisonSeries* series, std::uint64_t target) {
     if (!series || series->points.empty()) return nullptr;
+    if (target < series->points.front().x || target > series->points.back().x) return nullptr;
     return &*std::min_element(series->points.begin(), series->points.end(),
                               [&](const ComparisonPoint& a, const ComparisonPoint& b) {
                                   const auto da = a.x > target ? a.x - target : target - a.x;
@@ -123,10 +132,11 @@ std::string chart(const std::vector<ComparisonRun>& runs, const std::string& pro
     std::string title;
     std::string x_axis = "working_set";
     std::string y_axis = "ns_per_access";
-    for (const auto& run : runs) {
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        const auto& run = runs[i];
         const auto* found = find_probe(run, probe);
         if (!found || found->points.empty()) continue;
-        series.push_back({run.label, found});
+        series.push_back({std::to_string(i + 1) + ". " + run.label, found});
         if (title.empty()) {
             title = found->title;
             x_axis = found->x_axis;
@@ -147,7 +157,11 @@ std::string chart(const std::vector<ComparisonRun>& runs, const std::string& pro
             ymax = std::max(ymax, p.y);
         }
     }
-    if (!(xmax > xmin) || !(ymax > 0.0)) return {};
+    if (!(ymax > 0.0)) return {};
+    if (xmin == xmax) {
+        xmin -= 0.5;
+        xmax += 0.5;
+    }
     ymax *= 1.05;
 
     constexpr double W = 940, H = 340, L = 72, R = 22, T = 20, B = 54;
@@ -156,9 +170,10 @@ std::string chart(const std::vector<ComparisonRun>& runs, const std::string& pro
     auto sy = [&](double y) { return T + ph - y / ymax * ph; };
 
     std::ostringstream out;
+    out.imbue(std::locale::classic());
     out << std::fixed << std::setprecision(2);
     out << "<section class='card'><h2>" << html_escape(title.empty() ? probe : title) << "</h2><svg viewBox='0 0 "
-        << W << ' ' << H << "'>";
+        << W << ' ' << H << "' role='img' aria-label='" << html_escape(title) << "'>";
     for (int i = 0; i <= 4; ++i) {
         const double y = ymax * i / 4.0;
         const double py = sy(y);
@@ -186,21 +201,25 @@ std::string chart(const std::vector<ComparisonRun>& runs, const std::string& pro
         }
     }
 
-    // Ticks come from the union of x positions of the first series.
-    const auto& reference = series.front().data->points;
+    std::vector<std::uint64_t> reference;
+    for (const auto& entry : series) {
+        for (const auto& point : entry.data->points) reference.push_back(point.x);
+    }
+    std::sort(reference.begin(), reference.end());
+    reference.erase(std::unique(reference.begin(), reference.end()), reference.end());
     const std::size_t tick_count = std::min<std::size_t>(7, reference.size());
-    for (std::size_t i = 0; i < tick_count && reference.size() > 1; ++i) {
+    for (std::size_t i = 0; i < tick_count; ++i) {
         const std::size_t idx = i * (reference.size() - 1) / std::max<std::size_t>(1, tick_count - 1);
-        if (reference[idx].x == 0) continue;
-        out << "<text class='tick' x='" << sx(std::log2(static_cast<double>(reference[idx].x))) << "' y='"
+        out << "<text class='tick' x='" << sx(std::log2(static_cast<double>(reference[idx]))) << "' y='"
             << (T + ph + 22) << "' text-anchor='middle'>"
-            << html_escape(x_tick_label(x_axis, reference[idx].x)) << "</text>";
+            << html_escape(x_tick_label(x_axis, reference[idx])) << "</text>";
     }
 
     out << "<text class='axislabel' x='" << (L + pw / 2) << "' y='" << (H - 8) << "' text-anchor='middle'>"
         << html_escape(axis_title(x_axis)) << "</text><text class='axislabel' transform='translate(14,"
         << (T + ph / 2) << ") rotate(-90)' text-anchor='middle'>"
-        << (y_axis == "gib_per_second" ? "GiB / s" : "ns / access") << "</text></svg>";
+        << (y_axis == "gib_per_second" ? "GiB / s" : probe == "line_pair" ? "ns / dependent pair" : "ns / access")
+        << "</text></svg>";
 
     out << "<div class='legend'>";
     for (std::size_t si = 0; si < series.size(); ++si) {
@@ -213,16 +232,16 @@ std::string chart(const std::vector<ComparisonRun>& runs, const std::string& pro
 
 void write_level_table(std::ostream& out, const std::vector<ComparisonRun>& runs) {
     out << "<section class='card'><h2>Cache-level comparison</h2>"
-           "<p class='note'>Each cell is taken from the curve at a working set near half of that machine's "
-           "own reported cache size, so machines with different cache sizes are still compared at a "
-           "comparable point in their own hierarchy. Cells are blank when the machine did not report that "
-           "level.</p>"
-           "<table><tr><th>Run</th><th>Level</th><th>Reported size</th><th>Latency</th><th>Cycles</th>"
-           "<th>Read</th><th>Write</th></tr>";
-    for (const auto& run : runs) {
+           "<p class='note'>The table shows a measured point near half of each reported cache's capacity "
+           "when that footprint is in range. Each timing includes the full access path.</p>"
+           "<table><tr><th>Run</th><th>Level</th><th>Reported size</th><th>Measured set</th>"
+           "<th>Latency</th><th>Read</th><th>Write</th><th>Copy</th></tr>";
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        const auto& run = runs[i];
         const auto* latency = find_probe(run, "dependent_latency");
         const auto* read = find_probe(run, "sequential_read");
         const auto* write = find_probe(run, "sequential_write");
+        const auto* copy = find_probe(run, "copy");
         const std::uint64_t sizes[3] = {run.l1d_bytes, run.l2_bytes, run.l3_bytes};
         bool any = false;
         for (int level = 0; level < 3; ++level) {
@@ -232,27 +251,31 @@ void write_level_table(std::ostream& out, const std::vector<ComparisonRun>& runs
             const auto* lp = closest(latency, target);
             const auto* rp = closest(read, target);
             const auto* wp = closest(write, target);
-            out << "<tr><td>" << html_escape(run.label) << "</td><td>L" << (level + 1) << "</td><td>"
-                << format_bytes(sizes[level]) << "</td><td class='metric'>"
-                << (lp ? fixed(lp->y, 2) + " ns" : "-") << "</td><td class='metric'>"
-                << (lp && run.cpu_mhz > 0 ? fixed(lp->y * run.cpu_mhz / 1000.0, 1) : "-")
+            const auto* cp = closest(copy, target);
+            out << "<tr><td>" << (i + 1) << ". " << html_escape(run.label) << "</td><td>L" << (level + 1) << "</td><td>"
+                << format_bytes(sizes[level]) << "</td><td>"
+                << (lp ? format_bytes(lp->x) : "-") << "</td><td class='metric'>"
+                << (lp ? fixed(lp->y, 2) + " ns" : "-")
                 << "</td><td class='metric'>" << (rp ? fixed(rp->y, 2) + " GiB/s" : "-")
-                << "</td><td class='metric'>" << (wp ? fixed(wp->y, 2) + " GiB/s" : "-") << "</td></tr>";
+                << "</td><td class='metric'>" << (wp ? fixed(wp->y, 2) + " GiB/s" : "-")
+                << "</td><td class='metric'>" << (cp ? fixed(cp->y, 2) + " GiB/s" : "-") << "</td></tr>";
         }
         if (!any) {
-            out << "<tr><td>" << html_escape(run.label)
-                << "</td><td colspan='6'>no reported cache geometry in this CSV</td></tr>";
+            out << "<tr><td>" << (i + 1) << ". " << html_escape(run.label)
+                << "</td><td colspan='7'>Cache geometry is unavailable in this CSV.</td></tr>";
         }
-        // Deepest measured point: a practical stand-in for main memory.
+        // The cap and actual hierarchy determine which region the final point covers.
         if (latency && !latency->points.empty()) {
             const auto& deepest = latency->points.back();
             const auto* rp = closest(read, deepest.x);
-            out << "<tr><td>" << html_escape(run.label) << "</td><td>DRAM</td><td>"
-                << format_bytes(deepest.x) << "</td><td class='metric'>" << fixed(deepest.y, 2)
-                << " ns</td><td class='metric'>"
-                << (run.cpu_mhz > 0 ? fixed(deepest.y * run.cpu_mhz / 1000.0, 1) : "-")
+            const auto* wp = closest(write, deepest.x);
+            const auto* cp = closest(copy, deepest.x);
+            out << "<tr><td>" << (i + 1) << ". " << html_escape(run.label)
+                << "</td><td>Largest set</td><td>–</td><td>"
+                << format_bytes(deepest.x) << "</td><td class='metric'>" << fixed(deepest.y, 2) << " ns"
                 << "</td><td class='metric'>" << (rp ? fixed(rp->y, 2) + " GiB/s" : "-")
-                << "</td><td class='metric'>-</td></tr>";
+                << "</td><td class='metric'>" << (wp ? fixed(wp->y, 2) + " GiB/s" : "-")
+                << "</td><td class='metric'>" << (cp ? fixed(cp->y, 2) + " GiB/s" : "-") << "</td></tr>";
         }
     }
     out << "</table></section>";
@@ -266,7 +289,7 @@ body{font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-ser
 .wrap{max-width:1120px;margin:auto;padding:28px}
 .hero{background:var(--head);color:var(--headfg);border-radius:16px;padding:24px}
 .hero h1{margin:0 0 6px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px 22px;margin-top:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px 22px;margin-top:16px;overflow-x:auto}
 .card svg{width:100%;height:auto}
 .grid{stroke:var(--line)}.axis{stroke:var(--muted)}
 .tick{font-size:10px;fill:var(--muted)}.axislabel{font-size:11px;fill:var(--muted)}
@@ -284,20 +307,26 @@ th{background:var(--thead)}
 } // namespace
 
 ComparisonRun read_csv_run(const std::filesystem::path& path) {
-    std::ifstream in(path);
+    std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("could not open " + path.string());
-    std::string header_line;
-    if (!std::getline(in, header_line)) throw std::runtime_error("empty CSV: " + path.string());
-    const auto header = parse_csv_line(header_line);
+    auto header = read_record(in);
+    if (!header) throw std::runtime_error("empty CSV: " + path.string());
+    if (header->front().starts_with("\xEF\xBB\xBF")) header->front().erase(0, 3);
     std::map<std::string, std::size_t> col;
-    for (std::size_t i = 0; i < header.size(); ++i) col[header[i]] = i;
+    for (std::size_t i = 0; i < header->size(); ++i) col[(*header)[i]] = i;
 
-    for (const char* name : {"cpu", "os", "architecture", "preset", "probe", "x_value", "x_axis", "y_axis",
-                             "median_ns_per_access", "median_gib_s"}) {
+    const bool legacy = !col.contains("x_value");
+    const std::array required_axes = legacy ? std::array{"working_set_bytes", "stride_bytes"}
+                                           : std::array{"x_axis", "y_axis"};
+    auto require_column = [&](const char* name) {
         if (col.find(name) == col.end()) {
             throw std::runtime_error("not a CacheScope CSV (missing column '" + std::string(name) +
                                      "'): " + path.string());
         }
+    };
+    for (const auto* name : required_axes) require_column(name);
+    for (const char* name : {"cpu", "os", "architecture", "preset", "probe", "median_ns_per_access", "median_gib_s"}) {
+        require_column(name);
     }
 
     auto field = [&](const std::vector<std::string>& f, const char* name) -> std::string {
@@ -308,12 +337,11 @@ ComparisonRun read_csv_run(const std::filesystem::path& path) {
 
     ComparisonRun run;
     run.source_file = path.filename().string();
-    std::string line;
     bool first = true;
-    while (std::getline(in, line)) {
-        if (line.empty() || line == "\r") continue;
-        const auto f = parse_csv_line(line);
-        if (f.size() < header.size()) continue;
+    while (const auto record = read_record(in)) {
+        const auto& f = *record;
+        if (f.size() == 1 && f.front().empty()) continue;
+        if (f.size() != header->size()) throw std::runtime_error("CSV row has the wrong field count: " + path.string());
         if (first) {
             run.cpu = field(f, "cpu");
             run.os = field(f, "os");
@@ -321,6 +349,11 @@ ComparisonRun read_csv_run(const std::filesystem::path& path) {
             run.pointer_bits = field(f, "pointer_bits");
             run.compiler = field(f, "compiler");
             run.preset = field(f, "preset");
+            run.version = field(f, "version");
+            run.timestamp_utc = field(f, "timestamp_utc");
+            run.pinned_cpu = field(f, "pinned_cpu");
+            run.target_sample_ms = field(f, "target_sample_ms");
+            run.cancelled = field(f, "cancelled") == "true";
             run.l1d_bytes = to_u64(field(f, "l1d_bytes"));
             run.l2_bytes = to_u64(field(f, "l2_bytes"));
             run.l3_bytes = to_u64(field(f, "l3_bytes"));
@@ -331,21 +364,25 @@ ComparisonRun read_csv_run(const std::filesystem::path& path) {
             if (run.label.empty()) run.label = path.stem().string();
             first = false;
         }
-        const std::string probe = field(f, "probe");
+        auto probe = field(f, "probe");
         if (probe.empty()) continue;
+        if (probe == "latency") probe = "dependent_latency";
+        const bool is_stride = probe == "stride" || probe == "line_pair";
+        const bool is_bandwidth = probe == "sequential_read" || probe == "sequential_write" || probe == "copy";
         auto& series = run.probes[probe];
         if (series.title.empty()) {
             series.title = field(f, "probe_title");
             if (series.title.empty()) series.title = probe;
-            series.x_axis = field(f, "x_axis");
-            series.y_axis = field(f, "y_axis");
+            series.x_axis = legacy ? (is_stride ? "stride" : "working_set") : field(f, "x_axis");
+            series.y_axis = legacy ? (is_bandwidth ? "gib_per_second" : "ns_per_access") : field(f, "y_axis");
         }
-        const auto x = to_u64(field(f, "x_value"));
+        const auto x = to_u64(field(f, legacy ? (is_stride ? "stride_bytes" : "working_set_bytes") : "x_value"));
         const double y = to_double(
             field(f, series.y_axis == "gib_per_second" ? "median_gib_s" : "median_ns_per_access"));
-        if (x > 0 && std::isfinite(y) && y > 0.0) series.points.push_back({x, y});
+        if (x > 0 && y > 0.0) series.points.push_back({x, y});
     }
-    if (first) throw std::runtime_error("CSV contains no data rows: " + path.string());
+    std::erase_if(run.probes, [](const auto& entry) { return entry.second.points.empty(); });
+    if (run.probes.empty()) throw std::runtime_error("CSV contains no valid measurements: " + path.string());
 
     // Multiple runs can be concatenated into one file; keep the curves ordered.
     for (auto& [id, series] : run.probes) {
@@ -386,6 +423,7 @@ void write_comparison(const std::vector<ComparisonRun>& runs, const std::filesys
     }
     std::ofstream out(output, std::ios::binary);
     if (!out) throw std::runtime_error("could not create " + output.string());
+    out.imbue(std::locale::classic());
 
     out << "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -395,18 +433,20 @@ void write_comparison(const std::vector<ComparisonRun>& runs, const std::filesys
         << " run(s), median curves overlaid.</p></div>";
 
     out << "<section class='card'><h2>Runs</h2><table><tr><th>Label</th><th>CPU</th><th>OS</th>"
-           "<th>Arch</th><th>Compiler</th><th>Preset</th><th>File</th></tr>";
-    for (const auto& r : runs) {
-        out << "<tr><td>" << html_escape(r.label) << "</td><td>" << html_escape(r.cpu) << "</td><td>"
+           "<th>Architecture</th><th>Version</th><th>Preset</th><th>Pin</th><th>UTC timestamp</th></tr>";
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        const auto& r = runs[i];
+        out << "<tr><td>" << (i + 1) << ". " << html_escape(r.label) << (r.cancelled ? " (partial)" : "")
+            << "</td><td>" << html_escape(r.cpu) << "</td><td>"
             << html_escape(r.os) << "</td><td>"
             << html_escape(r.architecture + (r.pointer_bits.empty() ? "" : " / " + r.pointer_bits + "-bit"))
-            << "</td><td>" << html_escape(r.compiler) << "</td><td>" << html_escape(r.preset) << "</td><td>"
-            << html_escape(r.source_file) << "</td></tr>";
+            << "</td><td>" << html_escape(r.version.empty() ? "—" : r.version) << "</td><td>"
+            << html_escape(r.preset + (r.target_sample_ms.empty() ? "" : " · " + r.target_sample_ms + " ms"))
+            << "</td><td>" << html_escape(r.pinned_cpu == "-1" || r.pinned_cpu.empty() ? "—" : r.pinned_cpu)
+            << "</td><td>" << html_escape(r.timestamp_utc) << "</td></tr>";
     }
-    out << "</table><p class='note'>For defensible comparisons use the same CacheScope version and preset, "
-           "run on idle physical machines under comparable power and thermal conditions, and prefer three "
-           "runs per machine. Numbers from CI runners or virtual machines are validation data, not hardware "
-           "rankings.</p></section>";
+    out << "</table><p class='note'>Use matching versions and presets, repeat on idle physical machines, "
+           "and compare core placement, power and thermal conditions before interpreting gaps.</p></section>";
 
     write_level_table(out, runs);
 

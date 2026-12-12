@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,16 @@ int checks = 0;
     } while (false)
 
 using namespace cachescope;
+
+std::filesystem::path make_test_directory(std::string_view test) {
+    const auto base = std::filesystem::temp_directory_path();
+    std::random_device random;
+    for (int i = 0; i < 16; ++i) {
+        const auto path = base / ("cachescope_" + std::string(test) + "_" + std::to_string(random()));
+        if (std::filesystem::create_directory(path)) return path;
+    }
+    throw std::runtime_error("could not create an isolated test directory");
+}
 
 void test_statistics() {
     const auto s = compute_statistics({1.0, 2.0, 3.0, 4.0, 100.0});
@@ -208,9 +219,8 @@ void test_benchmark_and_reports() {
                              return a.working_set_bytes < b.working_set_bytes;
                          }));
 
-    const auto temp = std::filesystem::temp_directory_path() / "cachescope_test_report";
+    const auto temp = make_test_directory("report");
     std::error_code cleanup_ec;
-    std::filesystem::remove_all(temp, cleanup_ec);
     const auto paths = write_reports(result, temp);
     CHECK(std::filesystem::file_size(paths.json) > 200);
     CHECK(std::filesystem::file_size(paths.csv) > 200);
@@ -220,6 +230,8 @@ void test_benchmark_and_reports() {
     // Writing twice into the same directory must not clobber the first report.
     const auto second = write_reports(result, temp);
     CHECK(second.html != paths.html);
+    CHECK(second.html.stem() == second.csv.stem());
+    CHECK(second.html.stem() == second.json.stem());
 
     // Selective formats.
     const auto only_csv = write_reports(result, temp, ReportFormat::csv);
@@ -243,6 +255,7 @@ void test_benchmark_and_reports() {
     // CSV round trip through the comparison reader.
     const auto run = read_csv_run(paths.csv);
     CHECK(run.label == "unit test");
+    CHECK(run.version == kVersion);
     CHECK(!run.cpu.empty());
     CHECK(run.probes.count("dependent_latency") == 1);
     CHECK(run.probes.count("sequential_read") == 1);
@@ -263,6 +276,23 @@ void test_benchmark_and_reports() {
     CHECK(std::all_of(expanded.begin(), expanded.end(),
                       [](const std::filesystem::path& p) { return p.extension() == ".csv"; }));
 
+    auto multiline = result;
+    multiline.label = "unit, \"quoted\"\nline 2";
+    const auto multiline_paths = write_reports(multiline, temp, ReportFormat::csv);
+    CHECK(read_csv_run(multiline_paths.csv).label == multiline.label);
+
+    const auto legacy = temp / "legacy.csv";
+    {
+        std::ofstream output(legacy, std::ios::binary);
+        output << "timestamp_utc,cpu,os,architecture,preset,probe,working_set_bytes,stride_bytes,"
+                  "median_ns_per_access,median_gib_s\r\n"
+                  "2026-08-01T12:00:00Z,Test,Linux,x86_64,quick,latency,4096,64,1.25,0\r\n"
+                  "2026-08-01T12:00:00Z,Test,Linux,x86_64,quick,line_pair,4096,64,6.2,0\r\n";
+    }
+    const auto old_run = read_csv_run(legacy);
+    CHECK(old_run.probes.at("dependent_latency").points.front().x == 4096);
+    CHECK(old_run.probes.at("line_pair").points.front().x == 64);
+
     std::filesystem::remove_all(temp, cleanup_ec);
 }
 
@@ -272,6 +302,7 @@ void test_cancellation() {
     auto cfg = smoke_config();
     cfg.maximum_working_set_bytes = 1024 * 1024;
     const auto result = run_benchmark(cfg, [](const Progress&) { return false; });
+    CHECK(result.cancelled);
     const auto* latency = result.find("dependent_latency");
     CHECK(latency != nullptr);
     if (latency) CHECK(latency->points.size() <= 2);
@@ -280,8 +311,7 @@ void test_cancellation() {
 }
 
 void test_bad_csv_is_rejected() {
-    const auto temp = std::filesystem::temp_directory_path() / "cachescope_bad_csv";
-    std::filesystem::create_directories(temp);
+    const auto temp = make_test_directory("bad_csv");
     const auto path = temp / "not_cachescope.csv";
     {
         std::ofstream out(path);
@@ -304,6 +334,27 @@ void test_bad_csv_is_rejected() {
     CHECK(missing_threw);
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
+}
+
+void test_small_working_sets_and_affinity() {
+    auto cfg = smoke_config();
+    cfg.minimum_working_set_bytes = 1024;
+    cfg.maximum_working_set_bytes = 2048;
+    cfg.include_line_probe = true;
+    cfg.include_stride_probe = true;
+    cfg.pin_thread = true;
+    const auto before = detect_system();
+    if (!before.eligible_cpus.empty()) cfg.preferred_cpu = before.eligible_cpus.back();
+    const auto result = run_benchmark(cfg);
+    const auto* latency = result.find("dependent_latency");
+    CHECK(latency != nullptr);
+    if (latency) {
+        CHECK(!latency->points.empty());
+        for (const auto& point : latency->points) CHECK(point.working_set_bytes <= 2048);
+    }
+    CHECK(result.find("line_pair") == nullptr);
+    if (result.system.affinity_applied) CHECK(result.system.pinned_cpu == cfg.preferred_cpu);
+    CHECK(detect_system().eligible_cpus == before.eligible_cpus);
 }
 
 void test_system_detection() {
@@ -351,6 +402,7 @@ int main() {
     run("system_detection", test_system_detection);
     run("benchmark_and_reports", test_benchmark_and_reports);
     run("cancellation", test_cancellation);
+    run("small_working_sets_and_affinity", test_small_working_sets_and_affinity);
     run("bad_csv_rejected", test_bad_csv_is_rejected);
 
     if (failures == 0) {

@@ -18,7 +18,7 @@
 namespace cachescope {
 
 inline constexpr std::string_view kResultSchema = "cachescope-result-v2";
-inline constexpr std::string_view kVersion = "1.1.0";
+inline constexpr std::string_view kVersion = "1.2.0";
 
 enum class CacheType { data, instruction, unified, unknown };
 
@@ -51,6 +51,8 @@ struct SystemInfo {
     bool affinity_supported = false;
     bool affinity_applied = false;
     int pinned_cpu = -1;
+    int cache_geometry_cpu = -1;  // scope of OS cache records when CPU-specific
+    std::vector<int> eligible_cpus;
     double cpu_mhz_start = 0.0;  // 0 = unknown, sampled before the run (idle clock)
     double cpu_mhz_peak = 0.0;   // highest value seen while the benchmark was running
     double cpu_mhz_end = 0.0;    // sampled after the run, to expose clock drift
@@ -97,12 +99,12 @@ struct SweepSeries {
 // Two-thread cache-coherence experiment. Measures the cost of a contended
 // cache line versus one private line per thread.
 struct CoherencyPair {
-    std::string label;   // "sibling (adjacent CPU)" / "distant CPU"
+    std::string label;   // CPU placement description
     int cpu_a = -1;
     int cpu_b = -1;
     bool pinned = false;
-    Statistics shared_line_ns;   // two threads, atomics in the SAME cache line
-    Statistics padded_line_ns;   // two threads, atomics in DIFFERENT cache lines
+    Statistics shared_line_ns;   // aggregate elapsed ns per increment, same line
+    Statistics padded_line_ns;   // aggregate elapsed ns per increment, separate lines
     Statistics single_thread_ns; // one thread, uncontended baseline
     Statistics ping_pong_ns;     // round-trip store/observe latency between the two CPUs
 };
@@ -161,12 +163,16 @@ struct BenchmarkConfig {
     bool include_coherency_probe = true;
 };
 
+inline constexpr std::uint64_t kMaxWorkingSetBytes =
+    (sizeof(void*) == 4 ? 512ull : 4096ull) * 1024 * 1024;
+
 struct BenchmarkResult {
     std::string schema{kResultSchema};
     std::string version{kVersion};
     std::string timestamp_utc;
     std::string label;
     double duration_seconds = 0.0;
+    bool cancelled = false;
     SystemInfo system;
     BenchmarkConfig config;
     std::vector<SweepSeries> series;

@@ -1,238 +1,230 @@
-name: CacheScope CI
+name: CacheScope CI and release
 
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
-
-# A newer push supersedes an in-flight run of the same ref.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
-  # ---------------------------------------------------------------------------
-  # The headless build must work on a stock runner with no package manager, no
-  # Ninja and no developer shell. That is the configuration most people will
-  # actually use, so it is the one that gets the widest matrix.
-  # ---------------------------------------------------------------------------
-  headless:
+  build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Linux x86_64 gcc
-            os: ubuntu-latest
-            exe: ""
-          - name: Linux x86_64 clang
-            os: ubuntu-latest
-            cxx: clang++
-            exe: ""
-          - name: Linux arm64 gcc
-            os: ubuntu-24.04-arm
-            exe: ""
-          - name: macOS arm64 clang
-            os: macos-latest
-            exe: ""
-          - name: Windows x86_64 msvc
-            os: windows-latest
-            exe: ".exe"
+          - name: windows-x64-desktop
+            os: windows-2022
+            vs_arch: x64
+            triplet: x64-windows-static
+          - name: windows-x86-cli
+            os: windows-2022
+            vs_arch: Win32
+          - name: linux-x64-desktop
+            os: ubuntu-24.04
+            triplet: x64-linux
+          - name: linux-x64-cli
+            os: ubuntu-22.04
+          - name: linux-x86-cli
+            os: ubuntu-22.04
+            multilib: true
+          - name: linux-arm64-cli
+            os: ubuntu-22.04-arm
+          - name: macos-arm64-cli
+            os: macos-15
+          - name: macos-x64-cli
+            os: macos-15-intel
+          - name: linux-clang-strict
+            os: ubuntu-24.04
+            strict: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Select compiler
-        if: matrix.cxx != ''
+      - name: Install multilib
+        if: matrix.multilib
+        run: sudo apt-get update && sudo apt-get install -y g++-multilib
+
+      - name: Install Linux desktop dependencies
+        if: matrix.triplet == 'x64-linux'
+        timeout-minutes: 8
+        run: bash scripts/install_linux_gui_deps.sh
+
+      - name: Read vcpkg pin
+        if: matrix.triplet
         shell: bash
-        run: echo "CXX=${{ matrix.cxx }}" >> "$GITHUB_ENV"
+        run: echo "VCPKG_REF=$(python -c 'import json; print(json.load(open("vcpkg.json"))["builtin-baseline"])')" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        if: matrix.triplet
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_REF }}
+          path: .ci-vcpkg
+          persist-credentials: false
+
+      - uses: actions/cache@v4
+        if: matrix.triplet
+        with:
+          path: .ci-vcpkg-cache
+          key: vcpkg-${{ matrix.triplet }}-${{ matrix.os }}-${{ hashFiles('vcpkg.json') }}
+
+      - name: Bootstrap vcpkg on Windows
+        if: matrix.triplet && runner.os == 'Windows'
+        run: .\.ci-vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Bootstrap vcpkg on Linux
+        if: matrix.triplet && runner.os == 'Linux'
+        run: bash .ci-vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Set vcpkg cache location
+        if: matrix.triplet
+        shell: bash
+        run: |
+          mkdir -p .ci-vcpkg-cache
+          echo "VCPKG_BINARY_SOURCES=clear;files,${GITHUB_WORKSPACE}/.ci-vcpkg-cache,readwrite" >> "$GITHUB_ENV"
 
       - name: Configure
-        run: cmake --preset headless-release
-
-      - name: Build
-        run: cmake --build --preset headless-release --parallel
-
-      - name: Test
-        run: ctest --preset headless-release
-
-      # Runners are shared, virtualized and noisy, so this is a functional check
-      # that the binary runs and writes every report format - not a measurement.
-      - name: Smoke run
         shell: bash
+        env:
+          VS_ARCH: ${{ matrix.vs_arch }}
+          TRIPLET: ${{ matrix.triplet }}
+          MULTILIB: ${{ matrix.multilib }}
+          STRICT: ${{ matrix.strict }}
         run: |
-          ./build/headless-release/bin/cachescope_cli${{ matrix.exe }} \
-            --preset quick --max-mib 8 --samples 3 --sample-ms 2 \
-            --label "CI ${{ matrix.name }}" --out ci-results
+          options=(-DCMAKE_BUILD_TYPE=Release -DCACHESCOPE_PORTABLE_RUNTIME=ON)
+          if [[ -n "$VS_ARCH" ]]; then options+=(-A "$VS_ARCH"); fi
+          if [[ -n "$TRIPLET" ]]; then
+            options+=(-DCACHESCOPE_BUILD_GUI=ON "-DVCPKG_TARGET_TRIPLET=$TRIPLET"
+                      "-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/.ci-vcpkg/scripts/buildsystems/vcpkg.cmake")
+          fi
+          if [[ "$MULTILIB" == "true" ]]; then options+=(-DCMAKE_CXX_FLAGS=-m32); fi
+          if [[ "$RUNNER_OS" == "macOS" ]]; then options+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0); fi
+          if [[ "$STRICT" == "true" ]]; then
+            export CXX=clang++
+            options+=(-DCACHESCOPE_WERROR=ON)
+          fi
+          cmake -S . -B build "${options[@]}"
 
-      - name: Verify every report format was produced
-        shell: bash
+      - name: Build and test
         run: |
-          set -eu
-          for extension in html csv json md; do
-            count=$(find ci-results -name "*.${extension}" | wc -l)
-            if [ "$count" -lt 1 ]; then
-              echo "no .${extension} report was written"
-              exit 1
-            fi
-          done
-          # A report that silently contains no data points is a failure too.
-          rows=$(cat ci-results/*.csv | wc -l)
-          if [ "$rows" -lt 20 ]; then
-            echo "CSV report has only ${rows} lines"
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Stage and check installed programs
+        shell: bash
+        env:
+          TARGET: ${{ matrix.name }}
+        run: |
+          cmake --install build --config Release --prefix "$GITHUB_WORKSPACE/stage/CacheScope"
+          bin=stage/CacheScope/bin
+          ext=
+          if [[ "$RUNNER_OS" == "Windows" ]]; then ext=.exe; fi
+          version=$("$bin/cachescope_cli$ext" --version | tr -d '\r' | cut -d ' ' -f 2)
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Version $version does not match $GITHUB_REF_NAME"
             exit 1
           fi
-          echo "reports look well formed (${rows} CSV lines)"
-
-      - name: Comparison tool accepts its own output
-        shell: bash
-        run: |
-          ./build/headless-release/bin/cachescope_compare${{ matrix.exe }} \
-            --out ci-results/comparison.html ci-results
+          "$bin/cachescope_cli$ext" --preset standard --max-mib 2 --samples 3 --sample-ms 0.5 \
+            --no-coherency --quiet --label "$TARGET smoke" --out ci-results
+          python scripts/verify_reports.py ci-results "$version"
+          "$bin/cachescope_compare$ext" --out ci-results/comparison.html ci-results
           test -s ci-results/comparison.html
+          if [[ "$TARGET" == "linux-x64-desktop" ]]; then
+            timeout 30s xvfb-run -a "$bin/cachescope_gui" --smoke-test
+          fi
+          if [[ "$TARGET" == "windows-x64-desktop" ]]; then
+            test -s "$bin/cachescope_gui.exe"
+            test -s stage/CacheScope/licenses/sdl3.txt
+            test -s stage/CacheScope/licenses/imgui.txt
+          fi
+          echo "CACHESCOPE_PACKAGE=CacheScope-$version-$TARGET" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cachescope-reports-${{ matrix.name }}
+          name: reports-${{ matrix.name }}
           path: ci-results/
           if-no-files-found: error
 
-  # ---------------------------------------------------------------------------
-  # 32-bit builds. These catch size_t/uint64 assumptions that 64-bit builds hide.
-  # ---------------------------------------------------------------------------
-  windows-x86:
-    name: Windows 32-bit
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure
-        run: cmake -S . -B build-x86 -A Win32 -DCACHESCOPE_BUILD_GUI=OFF
-      - name: Build
-        run: cmake --build build-x86 --config Release --parallel
-      - name: Test
-        run: ctest --test-dir build-x86 -C Release --output-on-failure
-      - name: Smoke run
-        run: .\build-x86\bin\cachescope_cli.exe --preset quick --max-mib 8 --samples 3 --sample-ms 2 --label "CI win32" --out ci-results-x86
-
-  linux-x86:
-    name: Linux 32-bit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install multilib toolchain
-        run: sudo apt-get update && sudo apt-get install -y g++-multilib
-      - name: Configure
-        run: cmake --preset linux-x86
-      - name: Build
-        run: cmake --build --preset linux-x86 --parallel
-      - name: Test
-        run: ctest --preset linux-x86
-      - name: Smoke run
-        run: ./build/linux-x86/bin/cachescope_cli --preset quick --max-mib 8 --samples 3 --sample-ms 2 --label "CI linux32" --out ci-results-x86
-
-  # ---------------------------------------------------------------------------
-  # Warnings-as-errors on one configuration only, so a new compiler's fresh
-  # diagnostics cannot break every other job at once.
-  # ---------------------------------------------------------------------------
-  strict-warnings:
-    name: Warnings as errors
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: cmake -S . -B build-strict -DCACHESCOPE_WERROR=ON -DCMAKE_BUILD_TYPE=Release
-      - run: cmake --build build-strict --parallel
-
-  # ---------------------------------------------------------------------------
-  # The optional GUI, which is the only part that needs vcpkg.
-  # ---------------------------------------------------------------------------
-  gui:
-    name: GUI (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install GUI system dependencies
-        if: runner.os == 'Linux'
-        timeout-minutes: 15
+      - name: Archive verified installation
+        if: "!matrix.strict"
+        shell: bash
+        working-directory: stage
         run: |
-          set -euo pipefail
+          mkdir -p ../dist
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cmake -E tar cf "../dist/$CACHESCOPE_PACKAGE.zip" --format=zip -- CacheScope
+          else
+            tar -czf "../dist/$CACHESCOPE_PACKAGE.tar.gz" CacheScope
+          fi
 
-          # GitHub's Ubuntu image prefers azure.archive.ubuntu.com through a
-          # mirror list. Use the HTTPS Ubuntu archive directly so an unhealthy
-          # Azure mirror cannot stall this job indefinitely.
-          sudo sed -i \
-            's|mirror+file:/etc/apt/apt-mirrors.txt|https://archive.ubuntu.com/ubuntu|g' \
-            /etc/apt/sources.list.d/ubuntu.sources
-
-          apt_options=(
-            -o Acquire::Retries=3
-            -o Acquire::http::Timeout=30
-            -o Acquire::https::Timeout=30
-            -o Dpkg::Lock::Timeout=60
-          )
-          sudo apt-get "${apt_options[@]}" update
-
-          # vcpkg builds libxcrypt through vcpkg-make, whose port requires GNU autotools.
-          sudo env DEBIAN_FRONTEND=noninteractive \
-            apt-get "${apt_options[@]}" install -y --no-install-recommends \
-            autoconf autoconf-archive automake build-essential libltdl-dev libtool pkg-config \
-            libgl1-mesa-dev libglu1-mesa-dev libx11-dev libxext-dev libxft-dev libxrandr-dev \
-            libxcursor-dev libxi-dev libxfixes-dev libxss-dev libwayland-dev \
-            libxkbcommon-dev wayland-protocols libegl1-mesa-dev libibus-1.0-dev \
-            libasound2-dev libpulse-dev libudev-dev
-
-      # The hosted runners ship a vcpkg checkout already; use it instead of
-      # cloning, and cache the built packages so later runs take seconds.
-      - name: Cache vcpkg packages
-        uses: actions/cache@v4
+      - uses: actions/upload-artifact@v4
+        if: "!matrix.strict"
         with:
-          path: build-gui/vcpkg_installed
-          key: vcpkg-${{ matrix.os }}-${{ hashFiles('vcpkg.json') }}
+          name: package-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
 
-      - name: Configure
+  publish:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify archives and write checksums
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          archives=(*.tar.gz *.zip)
+          test "${#archives[@]}" = 8
+          sha256sum -- "${archives[@]}" | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          cmake -S . -B build-gui \
-            -DCACHESCOPE_BUILD_GUI=ON \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          version="${GITHUB_REF_NAME#v}"
+          notes="$RUNNER_TEMP/cachescope-release.md"
+          awk -v heading="## $version" '
+            /^## / { if (collect) exit; collect = $0 == heading; next }
+            collect { print }
+          ' CHANGELOG.md > "$notes"
+          test -s "$notes"
+          {
+            printf '\n[Download guide, compatibility, and sample report](https://r800360.github.io/CacheScope/)\n'
+            printf '\nThe archives contain portable executables. Verify downloads with `SHA256SUMS.txt`.\n'
+          } >> "$notes"
 
-      - name: Build
-        run: cmake --build build-gui --config Release --parallel
-
-      - name: Test core in the GUI configuration
-        run: ctest --test-dir build-gui -C Release --output-on-failure
-
-  # ---------------------------------------------------------------------------
-  # Tagged releases get ready-to-run binaries, so nobody has to build CacheScope
-  # just to contribute a measurement from their machine.
-  # ---------------------------------------------------------------------------
-  package:
-    name: Package ${{ matrix.os }}
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [headless]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - run: cmake --preset headless-release
-      - run: cmake --build --preset headless-release --parallel
-      - name: Package
-        run: cpack --config build/headless-release/CPackConfig.cmake -B build/headless-release/package
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cachescope-${{ runner.os }}-${{ runner.arch }}
-          path: |
-            build/headless-release/package/*.zip
-            build/headless-release/package/*.tar.gz
-          if-no-files-found: error
+          if gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft > "$RUNNER_TEMP/release-is-draft"; then
+            test "$(cat "$RUNNER_TEMP/release-is-draft")" = true
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
+              --title "CacheScope $version" --notes-file "$notes"
+          fi
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

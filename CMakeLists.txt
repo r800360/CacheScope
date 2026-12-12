@@ -7,6 +7,11 @@ cmake_minimum_required(VERSION 3.21)
 option(CACHESCOPE_BUILD_GUI "Build the Dear ImGui + SDL3 GUI (requires vcpkg)" OFF)
 option(CACHESCOPE_BUILD_TESTS "Build CacheScope tests" ON)
 option(CACHESCOPE_WERROR "Treat compiler warnings as errors" OFF)
+option(CACHESCOPE_PORTABLE_RUNTIME "Link the compiler runtime into release executables" OFF)
+
+if(CACHESCOPE_PORTABLE_RUNTIME)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 if(CACHESCOPE_BUILD_GUI)
     set(VCPKG_MANIFEST_FEATURES "gui" CACHE STRING "vcpkg manifest features" FORCE)
@@ -26,7 +31,7 @@ else()
 endif()
 
 project(CacheScope
-    VERSION 1.1.0
+    VERSION 1.2.0
     DESCRIPTION "Portable CPU cache characterization suite"
     LANGUAGES CXX)
 
@@ -40,6 +45,12 @@ if(NOT _cachescope_multi_config AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+if(CACHESCOPE_PORTABLE_RUNTIME AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_link_options(-static-libgcc -static-libstdc++)
+endif()
 
 # Prefer C++23, but fall back to C++20 so the suite still builds on older
 # toolchains. Nothing in the measurement engine needs a C++23-only feature.
@@ -136,17 +147,13 @@ if(CACHESCOPE_BUILD_GUI)
     set(OpenGL_GL_PREFERENCE GLVND)
     find_package(OpenGL REQUIRED)
 
-    add_executable(cachescope_gui src/gui_main.cpp)
+    add_executable(cachescope_gui WIN32 src/gui_main.cpp)
     target_link_libraries(cachescope_gui PRIVATE
         CacheScope::core
         imgui::imgui
         SDL3::SDL3
         OpenGL::GL
     )
-    if(WIN32)
-        # Keep the console attached: the GUI still prints fatal init errors.
-        set_target_properties(cachescope_gui PROPERTIES WIN32_EXECUTABLE OFF)
-    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -166,6 +173,10 @@ if(CACHESCOPE_BUILD_TESTS)
                     --only-sweeps --no-copy --quiet --formats all
                     --label "ctest smoke" --out "${CMAKE_CURRENT_BINARY_DIR}/ctest-results")
         set_tests_properties(cachescope_cli_smoke PROPERTIES TIMEOUT 600)
+        add_test(NAME cachescope_cli_invalid_number COMMAND cachescope_cli --sample-ms nan)
+        add_test(NAME cachescope_cli_invalid_size COMMAND cachescope_cli --min-kib 2048 --max-mib 1)
+        set_tests_properties(cachescope_cli_invalid_number cachescope_cli_invalid_size
+                             PROPERTIES WILL_FAIL TRUE TIMEOUT 10)
     endif()
 endif()
 
@@ -176,8 +187,17 @@ include(GNUInstallDirs)
 install(TARGETS cachescope_cli cachescope_compare RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(CACHESCOPE_BUILD_GUI)
     install(TARGETS cachescope_gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(WIN32 AND TARGET SDL3::SDL3-shared)
+        install(IMPORTED_RUNTIME_ARTIFACTS SDL3::SDL3-shared RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
+    if(DEFINED VCPKG_INSTALLED_DIR AND DEFINED VCPKG_TARGET_TRIPLET)
+        foreach(_port IN ITEMS imgui sdl3)
+            install(FILES "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/${_port}/copyright"
+                    DESTINATION licenses RENAME "${_port}.txt")
+        endforeach()
+    endif()
 endif()
-install(FILES README.md DESTINATION ${CMAKE_INSTALL_DOCDIR} OPTIONAL)
+install(FILES docs/START.md DESTINATION .)
 
 set(CPACK_PACKAGE_NAME CacheScope)
 set(CPACK_PACKAGE_VENDOR CacheScope)

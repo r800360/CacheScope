@@ -2,12 +2,16 @@
 #include <cachescope/compare.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
-#include <cstdlib>
+#include <cmath>
+#include <csignal>
 #include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -22,9 +26,17 @@
 #  endif
 #  include <windows.h>
 #  include <shellapi.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#  include <fcntl.h>
+#  include <spawn.h>
+extern char** environ;
 #endif
 
 namespace {
+
+volatile std::sig_atomic_t interrupted = 0;
+
+void on_interrupt(int) { interrupted = 1; }
 
 void usage() {
     std::cout << R"(CacheScope - portable CPU cache characterization
@@ -45,7 +57,7 @@ Sweep control
   --max-mib N                   Largest working set (default: automatic)
   --samples N                   Samples per point (minimum 3)
   --sample-ms N                 Target duration of each timing sample
-  --cpu N                       Prefer logical CPU N for the benchmark thread
+  --cpu N                       Pin to logical CPU N (see --info for available IDs)
   --no-pin                      Do not pin the benchmark thread
 
 Experiment selection
@@ -72,6 +84,27 @@ Recommended comparable run:
 std::string require_value(int& i, int argc, char** argv, std::string_view option) {
     if (++i >= argc) throw std::runtime_error("missing value for " + std::string(option));
     return argv[i];
+}
+
+template <class Integer>
+Integer read_integer(std::string_view text, std::string_view option, Integer minimum, Integer maximum) {
+    Integer value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size() || value < minimum || value > maximum) {
+        throw std::invalid_argument(std::string(option) + " expects an integer from " +
+                                    std::to_string(minimum) + " to " + std::to_string(maximum));
+    }
+    return value;
+}
+
+double read_sample_ms(const std::string& text) {
+    std::istringstream input(text);
+    input.imbue(std::locale::classic());
+    double value = 0.0;
+    if (!(input >> value) || !input.eof() || !std::isfinite(value) || value < 0.25 || value > 1000.0) {
+        throw std::invalid_argument("--sample-ms expects a number from 0.25 to 1000");
+    }
+    return value;
 }
 
 std::vector<std::string> split(std::string_view text, char separator) {
@@ -111,6 +144,11 @@ void print_system(const cachescope::SystemInfo& system) {
               << "  Page:  " << cachescope::format_bytes(system.page_size_bytes);
     if (system.total_ram_bytes) std::cout << ", RAM " << cachescope::format_bytes(system.total_ram_bytes);
     std::cout << '\n' << "  Build: " << system.compiler << ", " << system.build_flavor << '\n';
+    if (!system.eligible_cpus.empty()) {
+        std::cout << "  CPU IDs available for pinning:";
+        for (const int cpu : system.eligible_cpus) std::cout << ' ' << cpu;
+        std::cout << '\n';
+    }
     if (system.cpu_mhz_start > 0.0) {
         std::cout << "  Clock: " << static_cast<long long>(system.cpu_mhz_start) << " MHz (as reported now)\n";
     }
@@ -133,15 +171,26 @@ void print_system(const cachescope::SystemInfo& system) {
 
 void open_in_browser(const std::filesystem::path& path) {
     if (path.empty()) return;
-    const auto absolute = std::filesystem::absolute(path).string();
+    const auto absolute = std::filesystem::absolute(path);
 #if defined(_WIN32)
-    ShellExecuteA(nullptr, "open", absolute.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-#elif defined(__APPLE__)
-    const auto command = "open \"" + absolute + "\" >/dev/null 2>&1 &";
-    if (std::system(command.c_str()) != 0) std::cerr << "Could not open " << absolute << '\n';
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", absolute.c_str(), nullptr, nullptr,
+                                                 SW_SHOWNORMAL)) <= 32) {
+        std::cerr << "Could not open " << absolute << '\n';
+    }
+#elif defined(__unix__) || defined(__APPLE__)
+#  if defined(__APPLE__)
+    char opener[] = "open";
+#  else
+    char opener[] = "xdg-open";
+#  endif
+    auto filename = absolute.string();
+    char* args[] = {opener, filename.data(), nullptr};
+    pid_t child{};
+    if (posix_spawnp(&child, opener, nullptr, nullptr, args, environ) != 0) {
+        std::cerr << "Could not open " << absolute << '\n';
+    }
 #else
-    const auto command = "xdg-open \"" + absolute + "\" >/dev/null 2>&1 &";
-    if (std::system(command.c_str()) != 0) std::cerr << "Could not open " << absolute << '\n';
+    std::cerr << "Open this report in your browser: " << absolute << '\n';
 #endif
 }
 
@@ -150,7 +199,7 @@ public:
     explicit ProgressPrinter(bool enabled) : enabled_(enabled) {}
 
     bool operator()(const cachescope::Progress& p) {
-        if (!enabled_) return true;
+        if (!enabled_ || interrupted) return interrupted == 0;
         const auto now = std::chrono::steady_clock::now();
         const bool last = p.total > 0 && p.completed >= p.total;
         if (!last && now - last_draw_ < std::chrono::milliseconds(120)) return true;
@@ -195,7 +244,14 @@ int main(int argc, char** argv) {
 
         // Parse --preset first so that later explicit overrides always win.
         for (int i = 1; i < argc; ++i) {
-            if (std::string_view(argv[i]) == "--preset") preset = require_value(i, argc, argv, "--preset");
+            const std::string_view arg = argv[i];
+            if (arg == "--preset") {
+                preset = require_value(i, argc, argv, arg);
+            } else if (arg == "--label" || arg == "--out" || arg == "--repeat" || arg == "--formats" ||
+                       arg == "--max-mib" || arg == "--min-kib" || arg == "--samples" || arg == "--sample-ms" ||
+                       arg == "--cpu") {
+                (void)require_value(i, argc, argv, arg);
+            }
         }
         if (preset != "quick" && preset != "standard" && preset != "deep") {
             throw std::runtime_error("unknown preset '" + preset + "' (use quick, standard or deep)");
@@ -207,15 +263,20 @@ int main(int argc, char** argv) {
             if (arg == "--preset") ++i;
             else if (arg == "--label") config.label = require_value(i, argc, argv, arg);
             else if (arg == "--out") out_dir = require_value(i, argc, argv, arg);
-            else if (arg == "--repeat") repeat = std::stoi(require_value(i, argc, argv, arg));
+            else if (arg == "--repeat") repeat = read_integer(require_value(i, argc, argv, arg), arg, 1, 100);
             else if (arg == "--formats") formats = parse_formats(require_value(i, argc, argv, arg));
             else if (arg == "--max-mib")
-                config.maximum_working_set_bytes = std::stoull(require_value(i, argc, argv, arg)) * 1024ull * 1024ull;
+                config.maximum_working_set_bytes =
+                    read_integer<std::uint64_t>(require_value(i, argc, argv, arg), arg,
+                                                1, cachescope::kMaxWorkingSetBytes / (1024 * 1024)) * 1024 * 1024;
             else if (arg == "--min-kib")
-                config.minimum_working_set_bytes = std::stoull(require_value(i, argc, argv, arg)) * 1024ull;
-            else if (arg == "--samples") config.samples = std::stoi(require_value(i, argc, argv, arg));
-            else if (arg == "--sample-ms") config.target_sample_ms = std::stod(require_value(i, argc, argv, arg));
-            else if (arg == "--cpu") config.preferred_cpu = std::stoi(require_value(i, argc, argv, arg));
+                config.minimum_working_set_bytes =
+                    read_integer<std::uint64_t>(require_value(i, argc, argv, arg), arg,
+                                                1, cachescope::kMaxWorkingSetBytes / 1024) * 1024;
+            else if (arg == "--samples") config.samples = read_integer(require_value(i, argc, argv, arg), arg, 3, 100);
+            else if (arg == "--sample-ms") config.target_sample_ms = read_sample_ms(require_value(i, argc, argv, arg));
+            else if (arg == "--cpu")
+                config.preferred_cpu = read_integer(require_value(i, argc, argv, arg), arg, 0, std::numeric_limits<int>::max());
             else if (arg == "--no-pin") config.pin_thread = false;
             else if (arg == "--no-copy") config.include_copy = false;
             else if (arg == "--no-line") config.include_line_probe = false;
@@ -245,7 +306,12 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("unknown option: " + std::string(arg));
             }
         }
-        if (repeat < 1) throw std::runtime_error("--repeat must be at least 1");
+        if (!config.pin_thread && config.preferred_cpu >= 0) {
+            throw std::invalid_argument("--cpu requires pinning; remove --no-pin");
+        }
+        if (repeat > 1) formats = formats | cachescope::ReportFormat::csv;
+        if (open_report) formats = formats | cachescope::ReportFormat::html;
+        std::signal(SIGINT, on_interrupt);
 
         const auto system = cachescope::detect_system();
         std::cout << "CacheScope " << cachescope::kVersion << '\n';
@@ -258,14 +324,14 @@ int main(int argc, char** argv) {
         std::vector<std::filesystem::path> csv_reports;
         std::filesystem::path last_html;
 
-        for (int run_index = 1; run_index <= repeat; ++run_index) {
+        for (int run_index = 1; run_index <= repeat && !interrupted; ++run_index) {
             if (repeat > 1) std::cout << "\nRun " << run_index << " of " << repeat << '\n';
             ProgressPrinter printer(!quiet);
             auto result = cachescope::run_benchmark(config, std::ref(printer));
             printer.finish();
 
             const auto reports = cachescope::write_reports(result, out_dir, formats);
-            if (!reports.csv.empty()) csv_reports.push_back(reports.csv);
+            if (!reports.csv.empty() && !result.cancelled) csv_reports.push_back(reports.csv);
             if (!reports.html.empty()) last_html = reports.html;
 
             std::cout << "\nSummary for " << result.label << " (" << std::fixed << std::setprecision(1)
@@ -275,7 +341,7 @@ int main(int argc, char** argv) {
                           << " set " << std::setw(10) << cachescope::format_bytes(s.representative_working_set_bytes)
                           << "   latency " << std::setw(8) << std::setprecision(2) << s.latency_ns << " ns";
                 if (s.latency_cycles > 0.0) {
-                    std::cout << " (" << std::setprecision(1) << s.latency_cycles << " cyc)";
+                    std::cout << " (~" << std::setprecision(1) << s.latency_cycles << " cycles)";
                 }
                 std::cout << "   read " << std::setprecision(2) << s.sequential_read_gib_s
                           << " GiB/s   write " << s.sequential_write_gib_s << " GiB/s";
@@ -283,7 +349,7 @@ int main(int argc, char** argv) {
                 std::cout << '\n';
             }
             if (result.experimental.line_size_bytes) {
-                std::cout << "  experimental line size: " << result.experimental.line_size_bytes << " B\n";
+                std::cout << "  serialized line-pair transition: " << result.experimental.line_size_bytes << " B\n";
             }
             if (result.experimental.spatial_saturation_bytes) {
                 std::cout << "  spatial-locality saturation stride: "
@@ -321,6 +387,7 @@ int main(int argc, char** argv) {
                          "difference.\n";
         }
 
+        if (interrupted) return 130;
         if (open_report && !last_html.empty()) open_in_browser(last_html);
         return 0;
     } catch (const std::exception& e) {

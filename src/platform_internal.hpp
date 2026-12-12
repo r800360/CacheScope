@@ -1,13 +1,24 @@
 #pragma once
 
 #include <cachescope/benchmark.hpp>
+#include <memory>
 
 namespace cachescope::detail {
 
-// Pins the *calling* thread to `preferred_cpu` (or the first allowed CPU when
-// negative) and records the outcome in `info`. Returns false when the platform
-// offers no strict pinning or the request was rejected.
-bool apply_affinity(SystemInfo& info, int preferred_cpu);
+class ScopedAffinity {
+public:
+    ScopedAffinity();
+    ~ScopedAffinity();
+    ScopedAffinity(const ScopedAffinity&) = delete;
+    ScopedAffinity& operator=(const ScopedAffinity&) = delete;
+
+    // Restores the caller's affinity on destruction, including after cancellation.
+    bool bind(int cpu);
+
+private:
+    struct State;
+    std::unique_ptr<State> previous_;
+};
 
 // Pins the calling thread to exactly one logical CPU. Used by the multi-thread
 // coherency probe, which must place its two workers itself.
@@ -22,5 +33,8 @@ double maximum_cpu_mhz(int cpu);
 
 // Logical CPUs the process is actually allowed to run on, in ascending order.
 std::vector<int> allowed_cpus();
+
+// Refresh geometry for the CPU used to run the sweep, when exposed by the OS.
+void select_cache_geometry(SystemInfo& info, int cpu);
 
 } // namespace cachescope::detail

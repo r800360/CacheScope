@@ -11,6 +11,7 @@ vcpkg_installed/
 /ci-results*/
 *.html
 !docs/*.html
+!docs/example/*.html
 
 # Editor / OS
 *.user

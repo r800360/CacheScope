@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A portable desktop benchmark for CPU caches, memory latency, bandwidth, TLB reach, and false sharing.">
+  <meta name="theme-color" content="#edf2ed">
+  <title>CacheScope · CPU cache and memory benchmark</title>
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="shell topbar">
+    <a class="wordmark" href="./" aria-label="CacheScope home"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>CacheScope</a>
+    <nav aria-label="Main navigation">
+      <a href="#download">Download</a>
+      <a href="#example">Example</a>
+      <a href="https://github.com/r800360/CacheScope">Source</a>
+    </nav>
+  </header>
+
+  <main class="shell" id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div>
+        <p class="eyebrow"><span class="signal"></span> CacheScope 1.2.0</p>
+        <h1 id="headline">Measure how your CPU reaches memory.</h1>
+        <p class="intro">Run cache and memory experiments on your machine. Compare latency, bandwidth, translation pressure, and false sharing with portable reports.</p>
+        <div class="actions">
+          <a class="button primary" href="#download">Choose a download <span aria-hidden="true">↓</span></a>
+          <a class="button secondary" href="example/report.html">View sample report <span aria-hidden="true">↗</span></a>
+        </div>
+        <p class="platforms">Windows · Linux · macOS</p>
+      </div>
+      <figure class="hero-chart">
+        <div class="chart-head">
+          <div>
+            <p class="eyebrow">Recorded benchmark</p>
+            <h2>Dependent load latency</h2>
+          </div>
+          <span class="chart-unit">ns/access</span>
+        </div>
+        <img src="example/latency-curve.png" width="850" height="450" alt="A log-scale latency curve rising as the working set grows, with hardware-reported L1, L2, and L3 capacity markers.">
+        <figcaption><span>Intel Core Ultra 7 255H</span><span>Three consecutive runs</span></figcaption>
+      </figure>
+    </section>
+
+    <section class="downloads" id="download" aria-labelledby="downloads-title">
+      <div class="section-intro">
+        <div>
+          <p class="eyebrow">Download</p>
+          <h2 id="downloads-title">Pick your platform</h2>
+        </div>
+        <p>Extract the archive and open the desktop app or run the CLI in <code>bin/</code>. Every package includes a first-run guide.</p>
+      </div>
+      <div class="platform-grid">
+        <article class="platform">
+          <h3>Windows</h3>
+          <p>Windows 10 or 11</p>
+          <a class="asset preferred" href="https://github.com/r800360/CacheScope/releases/download/v1.2.0/CacheScope-1.2.0-windows-x64-desktop.zip"><span>x64 <small>Desktop + CLI</small></span><span aria-hidden="true">↓</span></a>
+          <a class="asset" href="https://github.com/r800360/CacheScope/releases/download/v1.2.0/CacheScope-1.2.0-windows-x86-cli.zip"><span>x86 <small>32-bit CLI</small></span><span aria-hidden="true">↓</span></a>
+          <p class="hint">Run <code>cachescope_gui.exe</code> from the x64 archive. The desktop app requires an OpenGL 3 driver.</p>
+        </article>
+        <article class="platform">
+          <h3>Linux</h3>
+          <p>Ubuntu or a compatible distribution</p>
+          <a class="asset preferred" href="https://github.com/r800360/CacheScope/releases/download/v1.2.0/CacheScope-1.2.0-linux-x64-desktop.tar.gz"><span>x64 <small>Desktop + CLI</small></span><span aria-hidden="true">↓</span></a>
+          <a class="asset" href="https://github.com/r800360/CacheScope/releases/download/v1.2.0/CacheScope-1.2.0-linux-x64-cli.tar.gz"><span>x64 <small>CLI</small></span><span aria-hidden="true">↓</span></a>
+          <a class="asset" href="https://github.com/r800360/CacheScope/releases/download/v1.2.0/CacheScope-1.2.0-linux-arm64-cli.tar.gz"><span>ARM64 <small>CLI</small></span><span aria-hidden="true">↓</span></a>
+          <a class="asset" href="https://github.com/r800360/CacheScope/releases/download/v1.2.0/CacheScope-1.2.0-linux-x86-cli.tar.gz"><span>x86 <small>32-bit CLI</small></span><span aria-hidden="true">↓</span></a>
+          <p class="hint">CLI builds target glibc 2.35+. Desktop targets Ubuntu 24.04 with OpenGL 3. The x86 build requires a 32-bit loader.</p>
+        </article>
+        <article class="platform">
+          <h3>macOS</h3>
+          <p>macOS 12 or later</p>
+          <a class="asset preferred" href="https://github.com/r800360/CacheScope/releases/download/v1.2.0/CacheScope-1.2.0-macos-arm64-cli.tar.gz"><span>Apple silicon <small>ARM64 CLI</small></span><span aria-hidden="true">↓</span></a>
+          <a class="asset" href="https://github.com/r800360/CacheScope/releases/download/v1.2.0/CacheScope-1.2.0-macos-x64-cli.tar.gz"><span>Intel <small>x64 CLI</small></span><span aria-hidden="true">↓</span></a>
+          <p class="hint">Run <code>./bin/cachescope_cli</code> from Terminal. See the guide for building the optional GUI.</p>
+        </article>
+      </div>
+      <p class="download-note"><a href="https://github.com/r800360/CacheScope/releases/tag/v1.2.0">Release notes</a> · <a href="https://github.com/r800360/CacheScope/releases/download/v1.2.0/SHA256SUMS.txt">SHA‑256 checksums</a> · <a href="https://github.com/r800360/CacheScope/blob/main/docs/START.md">First-run guide</a>. Windows and macOS downloads lack platform code signing.</p>
+    </section>
+
+    <section class="example" id="example" aria-labelledby="example-title">
+      <div>
+        <p class="eyebrow">Example results</p>
+        <h2 id="example-title">Follow a real run</h2>
+        <p>Inspect the median and sample spread at each working set, then overlay the three runs from the same logical CPU. The example includes the benchmark settings and raw measurements.</p>
+        <div class="actions">
+          <a class="button primary" href="example/report.html">Open full report <span aria-hidden="true">↗</span></a>
+          <a class="button secondary" href="example/comparison.html">Compare three runs</a>
+        </div>
+      </div>
+      <div class="example-files">
+        <h3>Reproduce the example</h3>
+        <a href="https://github.com/r800360/CacheScope/blob/main/docs/VALIDATION.md">Run protocol and findings <span aria-hidden="true">↗</span></a>
+        <a href="example/run-1.csv" download>Run 1 measurements · CSV <span aria-hidden="true">↓</span></a>
+        <a href="example/run-1.json" download>Run 1 statistics and settings · JSON <span aria-hidden="true">↓</span></a>
+        <a href="example/run-2.csv" download>Run 2 measurements · CSV <span aria-hidden="true">↓</span></a>
+        <a href="example/run-3.csv" download>Run 3 measurements · CSV <span aria-hidden="true">↓</span></a>
+      </div>
+    </section>
+
+    <section class="methods" aria-label="Benchmark methods">
+      <article><h3>Dependent latency</h3><p>A randomized chain makes each address depend on the previous load. Sweep the footprint to see where reuse gets more expensive.</p></article>
+      <article><h3>Streaming throughput</h3><p>Read, write, and copy at common working-set sizes. Rates count useful bytes and capture the behavior of actual streaming code.</p></article>
+      <article><h3>OS and concurrency</h3><p>Probe cache conflicts, translation reach, and the cost of placing two atomic counters on one cache line.</p></article>
+    </section>
+  </main>
+
+  <footer class="shell footer">
+    <a class="wordmark" href="./">CacheScope</a>
+    <nav aria-label="Documentation">
+      <a href="https://github.com/r800360/CacheScope/blob/main/docs/EXPERIMENTS.md">Methodology</a>
+      <a href="https://github.com/r800360/CacheScope/blob/main/docs/INTERVIEW.md">Technical walkthrough</a>
+      <a href="https://github.com/r800360/CacheScope">GitHub ↗</a>
+    </nav>
+  </footer>
+</body>
+</html>

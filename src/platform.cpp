@@ -13,6 +13,7 @@
 #include <array>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -21,13 +22,7 @@
 #include <thread>
 
 #if defined(_WIN32)
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <windows.h>
+#  include "windows_utf8.hpp"
 #  if defined(CACHESCOPE_HAVE_POWRPROF)
 #    if __has_include(<powerbase.h>)
 #      include <powerbase.h>
@@ -432,20 +427,16 @@ std::vector<CacheInfo> detect_apple_caches(std::vector<std::string>& notes) {
 // Windows
 // ---------------------------------------------------------------------------
 #if defined(_WIN32)
+std::string read_registry_text(const wchar_t* key, const wchar_t* value) {
+    std::array<wchar_t, 512> buffer{};
+    DWORD bytes = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key, value, RRF_RT_REG_SZ, nullptr, buffer.data(), &bytes)
+        != ERROR_SUCCESS) return {};
+    return trim(detail::utf16_to_utf8(buffer.data()));
+}
+
 std::string windows_cpu_name() {
-    HKEY key{};
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0,
-                      KEY_READ, &key) != ERROR_SUCCESS) {
-        return {};
-    }
-    char buffer[512]{};
-    DWORD type = 0;
-    DWORD size = sizeof(buffer) - 1;
-    const auto status = RegQueryValueExA(key, "ProcessorNameString", nullptr, &type,
-                                         reinterpret_cast<LPBYTE>(buffer), &size);
-    RegCloseKey(key);
-    if (status == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ)) return trim(buffer);
-    return {};
+    return read_registry_text(L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString");
 }
 
 DWORD windows_registry_mhz() {
@@ -544,27 +535,15 @@ std::vector<CacheInfo> detect_windows_caches(int cpu = -1) {
 }
 
 std::string windows_version_string() {
-    std::string name = "Windows";
-    HKEY key{};
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0,
-                      KEY_READ, &key) == ERROR_SUCCESS) {
-        char product[256]{};
-        DWORD type = 0;
-        DWORD size = sizeof(product) - 1;
-        if (RegQueryValueExA(key, "ProductName", nullptr, &type, reinterpret_cast<LPBYTE>(product),
-                             &size) == ERROR_SUCCESS &&
-            (type == REG_SZ || type == REG_EXPAND_SZ)) {
-            name = trim(product);
-        }
-        char build[64]{};
-        size = sizeof(build) - 1;
-        if (RegQueryValueExA(key, "CurrentBuildNumber", nullptr, &type,
-                             reinterpret_cast<LPBYTE>(build), &size) == ERROR_SUCCESS &&
-            (type == REG_SZ || type == REG_EXPAND_SZ)) {
-            name += " build " + trim(build);
-        }
-        RegCloseKey(key);
-    }
+    constexpr auto key = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    auto name = read_registry_text(key, L"ProductName");
+    if (name.empty()) name = "Windows";
+    const auto build = read_registry_text(key, L"CurrentBuildNumber");
+    unsigned build_number = 0;
+    std::from_chars(build.data(), build.data() + build.size(), build_number);
+    // Windows 11 can retain the Windows 10 product name in this registry key.
+    if (name.starts_with("Windows 10") && build_number >= 22000) name.replace(8, 2, "11");
+    if (!build.empty()) name += " build " + build;
     return name;
 }
 #endif  // _WIN32

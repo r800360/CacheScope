@@ -1,5 +1,6 @@
 // SDL3 and Dear ImGui desktop front end.
 #include <cachescope/benchmark.hpp>
+#include "paths.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -25,6 +26,8 @@
 namespace {
 
 using cachescope::BenchmarkResult;
+using cachescope::detail::path_from_utf8;
+using cachescope::detail::path_to_utf8;
 using Path = std::filesystem::path;
 
 struct SharedState {
@@ -37,21 +40,12 @@ struct SharedState {
     std::atomic<bool> cancel{false};
 };
 
-Path utf8_path(std::string_view value) {
-    return Path(std::u8string(value.begin(), value.end()));
-}
-
-std::string utf8_string(const Path& path) {
-    const auto text = path.generic_u8string();
-    return {text.begin(), text.end()};
-}
-
 Path default_results_folder() {
     if (const char* documents = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS); documents && *documents) {
-        return utf8_path(documents) / "CacheScope" / "results";
+        return path_from_utf8(documents) / "CacheScope" / "results";
     }
     if (char* data = SDL_GetPrefPath("CacheScope", "CacheScope")) {
-        const auto path = utf8_path(data) / "results";
+        const auto path = path_from_utf8(data) / "results";
         SDL_free(data);
         return path;
     }
@@ -59,7 +53,7 @@ Path default_results_folder() {
 }
 
 bool open_path(const Path& path) {
-    const auto name = utf8_string(std::filesystem::absolute(path));
+    const auto name = path_to_utf8(std::filesystem::absolute(path));
     std::string url = name.starts_with('/') ? "file://" : "file:///";
     if (name.starts_with("//")) url = "file:";  // Windows network path
     constexpr char digits[] = "0123456789ABCDEF";
@@ -328,7 +322,7 @@ int main(int argc, char** argv) {
     bool show_result = false;
     std::array<char, 192> label{};
     std::array<char, 4096> folder{};
-    const auto default_folder = utf8_string(default_results_folder());
+    const auto default_folder = path_to_utf8(default_results_folder());
     std::snprintf(folder.data(), folder.size(), "%s", default_folder.c_str());
     std::string ui_error;
 
@@ -419,7 +413,7 @@ int main(int argc, char** argv) {
                     ui_error.clear();
                     try {
                         if (!folder[0]) throw std::invalid_argument("Enter a results folder.");
-                        const auto output = std::filesystem::absolute(utf8_path(folder.data()));
+                        const auto output = std::filesystem::absolute(path_from_utf8(folder.data()));
                         if (worker.joinable()) worker.join();
                         auto config = cachescope::preset_config(preset_keys[static_cast<std::size_t>(preset)]);
                         config.label = label.data();
@@ -464,7 +458,7 @@ int main(int argc, char** argv) {
                     if (ImGui::Button("Open HTML report") && !open_path(html)) ui_error = SDL_GetError();
                     ImGui::SameLine();
                     if (ImGui::Button("Open results folder") && !open_path(html.parent_path())) ui_error = SDL_GetError();
-                    ImGui::TextWrapped("%s", utf8_string(html).c_str());
+                    ImGui::TextWrapped("%s", path_to_utf8(html).c_str());
                     result_view(*state.result);
                 } else {
                     ImGui::TextDisabled("Run a benchmark to view and export results.");

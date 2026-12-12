@@ -1,5 +1,7 @@
 #include <cachescope/benchmark.hpp>
 #include <cachescope/compare.hpp>
+#include "cli_entry.hpp"
+#include "paths.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -27,7 +29,6 @@
 #  include <windows.h>
 #  include <shellapi.h>
 #elif defined(__unix__) || defined(__APPLE__)
-#  include <fcntl.h>
 #  include <spawn.h>
 extern char** environ;
 #endif
@@ -233,7 +234,7 @@ private:
 
 } // namespace
 
-int main(int argc, char** argv) {
+int cli_main(int argc, char** argv) {
     try {
         std::string preset = "standard";
         std::filesystem::path out_dir = "results";
@@ -262,7 +263,7 @@ int main(int argc, char** argv) {
             const std::string_view arg = argv[i];
             if (arg == "--preset") ++i;
             else if (arg == "--label") config.label = require_value(i, argc, argv, arg);
-            else if (arg == "--out") out_dir = require_value(i, argc, argv, arg);
+            else if (arg == "--out") out_dir = cachescope::detail::path_from_utf8(require_value(i, argc, argv, arg));
             else if (arg == "--repeat") repeat = read_integer(require_value(i, argc, argv, arg), arg, 1, 100);
             else if (arg == "--formats") formats = parse_formats(require_value(i, argc, argv, arg));
             else if (arg == "--max-mib")
@@ -372,9 +373,9 @@ int main(int argc, char** argv) {
 
             std::cout << "  reports:";
             for (const auto* path : {&reports.html, &reports.csv, &reports.json, &reports.markdown}) {
-                if (!path->empty()) std::cout << ' ' << path->filename().string();
+                if (!path->empty()) std::cout << ' ' << cachescope::detail::path_to_utf8(path->filename());
             }
-            std::cout << "\n  in " << std::filesystem::absolute(out_dir).string() << '\n';
+            std::cout << "\n  in " << cachescope::detail::path_to_utf8(std::filesystem::absolute(out_dir)) << '\n';
         }
 
         if (csv_reports.size() > 1) {
@@ -382,9 +383,9 @@ int main(int argc, char** argv) {
             for (const auto& path : csv_reports) runs.push_back(cachescope::read_csv_run(path));
             const auto comparison = out_dir / "comparison_of_runs.html";
             cachescope::write_comparison(runs, comparison);
-            std::cout << "\nRun-to-run comparison: " << std::filesystem::absolute(comparison).string()
-                      << "\nCurves that do not overlap indicate an unstable machine, not a hardware "
-                         "difference.\n";
+            std::cout << "\nRun-to-run comparison: "
+                      << cachescope::detail::path_to_utf8(std::filesystem::absolute(comparison))
+                      << "\nUse the spread across repeated runs to judge measurement variability.\n";
         }
 
         if (interrupted) return 130;

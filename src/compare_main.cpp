@@ -1,5 +1,7 @@
 #include <cachescope/benchmark.hpp>
 #include <cachescope/compare.hpp>
+#include "cli_entry.hpp"
+#include "paths.hpp"
 
 #include <exception>
 #include <filesystem>
@@ -28,7 +30,7 @@ Examples:
 
 } // namespace
 
-int main(int argc, char** argv) {
+int cli_main(int argc, char** argv) {
     try {
         std::filesystem::path out = "cachescope_comparison.html";
         std::vector<std::filesystem::path> inputs;
@@ -36,7 +38,7 @@ int main(int argc, char** argv) {
             const std::string_view arg = argv[i];
             if (arg == "--out" || arg == "-o") {
                 if (++i >= argc) throw std::runtime_error("--out requires a path");
-                out = argv[i];
+                out = cachescope::detail::path_from_utf8(argv[i]);
             } else if (arg == "-h" || arg == "--help") {
                 usage();
                 return 0;
@@ -46,7 +48,7 @@ int main(int argc, char** argv) {
             } else if (!arg.empty() && arg.front() == '-') {
                 throw std::runtime_error("unknown option: " + std::string(arg));
             } else {
-                inputs.emplace_back(argv[i]);
+                inputs.push_back(cachescope::detail::path_from_utf8(argv[i]));
             }
         }
         if (inputs.empty()) {
@@ -61,10 +63,11 @@ int main(int argc, char** argv) {
         runs.reserve(files.size());
         for (const auto& path : files) {
             runs.push_back(cachescope::read_csv_run(path));
-            std::cout << "  loaded " << path.filename().string() << "  (" << runs.back().label << ")\n";
+            std::cout << "  loaded " << cachescope::detail::path_to_utf8(path.filename())
+                      << "  (" << runs.back().label << ")\n";
         }
         cachescope::write_comparison(runs, out);
-        std::cout << "\nComparison report: " << std::filesystem::absolute(out).string() << '\n';
+        std::cout << "\nComparison report: " << cachescope::detail::path_to_utf8(std::filesystem::absolute(out)) << '\n';
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "CacheScope compare error: " << e.what() << '\n';

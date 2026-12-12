@@ -764,9 +764,13 @@ std::vector<LevelSummary> summarize_levels(const BenchmarkResult& result, double
             s.latency_ns = p->ns_per_access.median;
             if (ghz > 0.0) s.latency_cycles = p->ns_per_access.median * ghz;
         }
-        if (const auto* p = closest_point(read, target)) s.sequential_read_gib_s = p->gib_per_second.median;
-        if (const auto* p = closest_point(write, target)) s.sequential_write_gib_s = p->gib_per_second.median;
-        if (const auto* p = closest_point(copy, target)) s.copy_gib_s = p->gib_per_second.median;
+        auto rate_at = [&](const SweepSeries* series) {
+            const auto* p = closest_point(series, s.representative_working_set_bytes);
+            return p && p->working_set_bytes == s.representative_working_set_bytes ? p->gib_per_second.median : 0.0;
+        };
+        s.sequential_read_gib_s = rate_at(read);
+        s.sequential_write_gib_s = rate_at(write);
+        s.copy_gib_s = rate_at(copy);
     };
 
     std::uint64_t last_cache = 0;
@@ -774,9 +778,10 @@ std::vector<LevelSummary> summarize_levels(const BenchmarkResult& result, double
         const auto* cache = representative_cache(result.system, level);
         if (!cache || cache->size_bytes == 0) continue;
         last_cache = std::max(last_cache, cache->size_bytes);
-        const std::uint64_t target =
-            std::max<std::uint64_t>(result.config.minimum_working_set_bytes, cache->size_bytes / 2);
-        if (latency->points.back().working_set_bytes < target) continue;
+        const auto target = cache->size_bytes / 2;
+        if (target < latency->points.front().working_set_bytes || target > latency->points.back().working_set_bytes) {
+            continue;
+        }
         LevelSummary s;
         s.label = "L" + std::to_string(level);
         s.reported_size_bytes = cache->size_bytes;
@@ -791,7 +796,7 @@ std::vector<LevelSummary> summarize_levels(const BenchmarkResult& result, double
             last_cache > 0 ? std::min(latency->points.back().working_set_bytes, last_cache * 2)
                            : latency->points.back().working_set_bytes;
         LevelSummary s;
-        s.label = "Beyond LLC / memory";
+        s.label = last_cache == 0 ? "Largest sampled set" : "Beyond reported caches";
         fill(s, target);
         summaries.push_back(s);
     }

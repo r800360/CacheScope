@@ -1,5 +1,6 @@
 #include <cachescope/compare.hpp>
 #include <cachescope/benchmark.hpp>
+#include "paths.hpp"
 
 #include <algorithm>
 #include <array>
@@ -336,7 +337,7 @@ ComparisonRun read_csv_run(const std::filesystem::path& path) {
     };
 
     ComparisonRun run;
-    run.source_file = path.filename().string();
+    run.source_file = detail::path_to_utf8(path.filename());
     bool first = true;
     while (const auto record = read_record(in)) {
         const auto& f = *record;
@@ -361,7 +362,7 @@ ComparisonRun read_csv_run(const std::filesystem::path& path) {
             run.cpu_mhz = to_double(field(f, "cpu_mhz"));
             run.label = field(f, "label");
             if (run.label.empty()) run.label = run.cpu;
-            if (run.label.empty()) run.label = path.stem().string();
+            if (run.label.empty()) run.label = detail::path_to_utf8(path.stem());
             first = false;
         }
         auto probe = field(f, "probe");

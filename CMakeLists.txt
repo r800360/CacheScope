@@ -140,6 +140,10 @@ target_link_libraries(cachescope_cli PRIVATE CacheScope::core)
 
 add_executable(cachescope_compare src/compare_main.cpp)
 target_link_libraries(cachescope_compare PRIVATE CacheScope::core)
+if(MINGW)
+    target_link_options(cachescope_cli PRIVATE -municode)
+    target_link_options(cachescope_compare PRIVATE -municode)
+endif()
 
 if(CACHESCOPE_BUILD_GUI)
     find_package(imgui CONFIG REQUIRED)
